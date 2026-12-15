@@ -893,8 +893,12 @@ function createPlugin(host) {
       "var KINDS=['time','flow'];var FIELDS=['min','max','idealMin','idealMax'];" +
       "function $(id){return document.getElementById(id);}" +
       "function post(message){try{window.parent.postMessage(message,'*');}catch(error){}}" +
-      "function size(){var rect=$('card').getBoundingClientRect();" +
-      "post({type:'streamline:size',width:Math.ceil(rect.width),height:Math.ceil(rect.height)});}" +
+      // The card is held to the frame's height and scrolls inside it, so the
+      // height asked for is that of its whole content: the skin then grows the
+      // dialog as far as it allows.
+      "function size(){var card=$('card');var rect=card.getBoundingClientRect();" +
+      "post({type:'streamline:size',width:Math.ceil(rect.width)," +
+      "height:Math.max(Math.ceil(rect.height),card.scrollHeight)});}" +
       "function note(text,bad){$('note').textContent=text||'';$('note').className=bad?'bad':'';}" +
       "function api(path,body){var init={};" +
       "if(body!==undefined){init.method='POST';init.headers={'Content-Type':'application/json'};" +
