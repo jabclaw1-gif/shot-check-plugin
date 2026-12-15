@@ -1,0 +1,73 @@
+{
+  "id": "shot-check.reaplugin",
+  "author": "jabclaw1-gif",
+  "name": "Shot check",
+  "description": "Checks every espresso against limits you set per profile, by shot time and by the flow at the end of the shot. Shows PASS or FAIL on the Streamline dashboard and says whether to grind finer or coarser.",
+  "version": "0.1.0",
+  "apiVersion": 1,
+  "permissions": [
+    "log",
+    "api",
+    "emit",
+    "pluginStorage",
+    "events.machine",
+    "events.shots",
+    "events.workflow"
+  ],
+  "settings": {
+    "ShowInInfoRow": {
+      "type": "boolean",
+      "label": "Show the result in the info row",
+      "description": "Adds the last shot's result, and the grind advice, to the dashboard's info row (Water, Steam, Tank, Clock, Weight). Only one plugin can change that row.",
+      "default": true
+    },
+    "HeaderButton": {
+      "type": "boolean",
+      "label": "Show a button in the top bar",
+      "description": "Adds a Shot check button with the last result to the top bar. The skin draws only one plugin button there, so leave this off if another plugin (such as a grinder) needs it.",
+      "default": false
+    },
+    "FlowSource": {
+      "type": "enum",
+      "label": "Flow to check",
+      "values": ["Machine (ml/s)", "Scale (g/s)"],
+      "default": "Machine (ml/s)",
+      "description": "Which flow the ending-flow limits apply to. The machine's flow is always there. The scale's flow needs a scale on every shot; without one, only the shot time is checked."
+    },
+    "EndWindowSeconds": {
+      "type": "number",
+      "label": "Ending flow: seconds averaged",
+      "description": "The ending flow is the average over this many seconds before the shot stopped (0.5 to 10).",
+      "default": 3
+    },
+    "MinShotSeconds": {
+      "type": "number",
+      "label": "Ignore shots shorter than (seconds)",
+      "description": "Shots shorter than this are not checked, so a flush or a shot stopped at once is not reported as a failure (0 to 30).",
+      "default": 5
+    },
+    "SaveToShot": {
+      "type": "boolean",
+      "label": "Save the result with the shot",
+      "description": "Writes the result into the shot's record, so it stays with the shot in the history and in exports.",
+      "default": true
+    }
+  },
+  "api": [
+    { "id": "skin", "type": "http", "data": {} },
+    { "id": "ui", "type": "http", "data": {} },
+    { "id": "state", "type": "http", "data": {} },
+    { "id": "rules", "type": "http", "data": {} },
+    { "id": "check", "type": "http", "data": {} },
+    {
+      "id": "changed",
+      "type": "websocket",
+      "data": {
+        "what": {
+          "type": "string",
+          "description": "Always \"skin\": only this plugin's skin answer changed."
+        }
+      }
+    }
+  ]
+}
