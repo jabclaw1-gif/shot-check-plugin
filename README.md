@@ -103,7 +103,13 @@ In Decaid: **Settings → Plugins → Shot check**.
 ## Install on a tablet
 
 In Decaid, open **Settings → Plugins**, choose **Install plugin → GitHub
-Release**, and enter this repository as `owner/name`.
+Release**, and enter:
+
+```
+jabclaw1-gif/shot-check-plugin
+```
+
+Decaid then checks this repository for new releases and offers updates.
 
 The plugin needs Decaid 0.9.2 or newer, and a Streamline version with plugin
 surfaces and the row-style shot strip (tested with 0.2.41). On an older
@@ -168,4 +174,10 @@ every release.
 
 ## Licence
 
-Not chosen yet.
+**GPL-3.0.** This program is free software: you can redistribute it and/or
+modify it under the terms of the GNU General Public License as published by
+the Free Software Foundation, either version 3 of the License, or (at your
+option) any later version. It is distributed in the hope that it will be
+useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. The full text is in
+[LICENSE](LICENSE).
