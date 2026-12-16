@@ -1,7 +1,8 @@
 # Shot check plugin for Decaid
 
 A [Decaid](https://github.com/decentespresso/decaid) plugin that checks every
-espresso against limits you set, and says whether the grind should change.
+espresso against limits you set, says whether the grind should change, and can
+set a motorised grinder to match.
 
 After each shot it answers two questions:
 
@@ -10,10 +11,12 @@ After each shot it answers two questions:
 2. **If it passed, does the grind need adjusting?** Finer, coarser, or no
    change.
 
-Limits can be different for each profile.
+Limits can be different for each profile. Out of the box it only gives advice:
+[changing the grinder](#changing-the-grinder) is switched on per profile.
 
-> **First version (0.1.0).** Tested in Decaid's simulator with the Streamline
-> skin, not yet on a real machine. See [Verified](#verified).
+> **Early version (0.2.0).** Tested in Decaid with a simulated machine and
+> simulated grinders, not yet on a real machine or a real grinder. See
+> [Verified](#verified).
 
 ## What staff see
 
@@ -27,6 +30,11 @@ Weight:
 | **Shot PASS** 20.3 s · **Grind** Finer | Passed, but quicker than ideal |
 | **Shot PASS** 36.3 s · **Grind** Coarser | Passed, but slower than ideal |
 | **Shot FAIL** 7.3 s · **Grind** Finer | Outside the limits (the label turns red) |
+| **Tap to set** 18 → 17.8 | Tap it to set the grinder to the new number |
+| **Grind** Finer 1 of 2 | Automatic: one more shot like this and the grinder is set |
+| **Grind** Setting 17.8 | The grinder is moving |
+| **Grind set** 18 → 17.8 | Done |
+| **Grind paused** Finer | A change went wrong (red). Tap for the reason |
 | **Shot check** Checking… | A shot is being pulled |
 | **Shot check** Not checked | The shot was too short to judge, or ended in an error |
 
@@ -77,15 +85,71 @@ to the default limits.
   | Shot slower than ideal, or ending flow slower than ideal | Grind coarser |
   | Time and flow point in opposite directions | Check the dose and the puck first |
 
-  The plugin gives a direction only. It does not suggest a grind number and
-  never changes the grinder.
-
 Not judged: shots shorter than 5 seconds (a setting), shots that ended with a
 machine error or a lost connection, and shots that Decaid imports or restores
 from a backup.
 
 The result is also saved with the shot (`annotations.extras.shotCheck`), so it
 stays with the shot in exports.
+
+## Changing the grinder
+
+This needs a grinder that Decaid can set, such as one driven by the
+[ZD-19 grind motor plugin](https://github.com/jabclaw1-gif/zd19-grind-motor)
+or the
+[xBloom grinder plugin](https://github.com/jabclaw1-gif/xbloom-grinder-plugin).
+
+1. Connect the grinder in Decaid and finish its own setup, so that it reports a
+   number.
+2. In Streamline, under **Settings → Connections → Grinder**, switch on
+   **Follow Grinder**. The Grind tile, and the number remembered for the
+   profile, then follow each change. Without it nothing more is sent after the
+   first change, because the shots are recorded with the wrong number.
+3. Check the two settings that depend on the grinder: **Higher numbers are
+   coarser** and **Grind change per step**.
+4. Open the Shot check page and choose for the profile in use:
+
+| Choice | What happens |
+|---|---|
+| **Advice only** (the default) | The grinder is never changed |
+| **Tap to apply** | After a shot, the dashboard offers the new number. A tap sets it |
+| **Automatic** | The grinder is set by itself, within the limits below |
+
+Start with **Tap to apply**, and move one profile to **Automatic** once the
+suggestions have been right for a while.
+
+**Automatic** only changes the grinder when all of this is true:
+
+- Two shots in a row, with the same profile, beans and grind, gave the same
+  advice.
+- Both were stopped by Decaid, at the target weight or the target volume. A
+  shot stopped by hand, or by the end of the profile, says little about the
+  grind. A machine that stops at the weight by itself, such as the Bengle, is
+  recorded as ending its own shots; switch on **Automatic: count every shot**
+  for it.
+- The new number is at most 1 from the number a person last chose. Further than
+  that, it offers the change for a tap instead.
+
+The numbers 2 and 1 are settings. After every change the count starts again.
+
+**Always**, also for a tap:
+
+- Only the grinder that was connected when the first profile was switched on is
+  set. If another one is connected, the page offers **Use this grinder**.
+- Nothing is sent if the profile, the beans or the grind changed after the
+  shot, while a shot is being pulled, or past the lowest or highest number the
+  grinder allows.
+- If a change is refused, the grinder reports a problem, or it has not arrived
+  within a minute, all changes are paused until someone taps **Resume grind
+  changes** on the page. A restart does not clear the pause.
+
+The page shows the last change with a button to go back, and each change is
+saved with the shot that led to it.
+
+> **Do not grind while the number is changing.** Decaid cannot tell when a
+> grinder like the ZD-19 is running. A change is sent a few seconds after the
+> shot ends, so a dose ground at that moment is partly the old grind and partly
+> the new one. Wait until the row says **Grind set**.
 
 ## Plugin settings
 
@@ -98,7 +162,12 @@ In Decaid: **Settings → Plugins → Shot check**.
 | Flow to check | Machine (ml/s) | Machine flow is always there. Scale flow (g/s) needs a scale on every shot; without one only the time is checked. |
 | Ending flow: seconds averaged | 3 | 0.5 to 10 |
 | Ignore shots shorter than | 5 s | 0 to 30 |
-| Save the result with the shot | on | Writes the result into the shot's record |
+| Save the result with the shot | on | Writes the result, and any grind change, into the shot's record |
+| Grind change per step | 0.2 | How far one change moves the dial, 0.05 to 10. Never less than the grinder's own step |
+| Automatic: shots in a row that must agree | 2 | 1 to 5 |
+| Automatic: furthest from the number you set | 1 | 0 to 20 |
+| Automatic: count every shot | off | On: shots stopped by hand or by the profile count too |
+| Higher numbers are coarser | on | Switch off if a higher number on the dial is a finer grind |
 
 ## Install on a tablet
 
@@ -116,9 +185,8 @@ surfaces and the row-style shot strip (tested with 0.2.41). On an older
 Streamline the plugin still judges shots and saves the result with each shot,
 but the info row may not change.
 
-It works alongside the
-[xBloom grinder plugin](https://github.com/jabclaw1-gif/xbloom-grinder-plugin):
-the two use different parts of the dashboard.
+It works alongside the grinder plugins named above: they use different parts of
+the dashboard.
 
 ## Tests
 
@@ -135,8 +203,17 @@ the manifest and checks that `plugin.js` parses. The second loads the plugin
 against a fake Decaid and covers a shot from start to result, every side of
 the time and flow limits, the grind advice, shots that are not judged, shots
 that were not just pulled, limits per profile, what is refused, storage
-failures, and the page's headers. GitHub runs both on every push and before
-every release.
+failures, the page's headers, and every rule for changing the grinder. GitHub
+runs both on every push and before every release.
+
+With the [grind motor project](https://github.com/jabclaw1-gif/zd19-grind-motor)
+next to this one (or its folder in `GRIND_MOTOR_DIR`) and a C++ compiler, a
+third test runs this plugin together with that plugin and the motor's own
+control code, turning a simulated grinder, including a jam:
+
+```bash
+node scripts/test-with-motor.mjs
+```
 
 ## Verified
 
@@ -146,8 +223,17 @@ every release.
 - **In the Streamline skin (0.2.41)** served against that simulator: the info
   row, the page as an overlay in light and dark, and saving limits. The skin's
   own parser accepts every surface the plugin sends.
-- **Not yet verified:** on a real machine, and on the Decaid and Streamline
-  versions installed on the cafe's tablets. The long-press menu entries were
+- **Changing the grinder, in Decaid 0.9.5 on a Mac with Streamline 0.2.44**, a
+  simulated machine and scale, and a stand-in grinder: the tap on the
+  dashboard, automatic changes after shots stopped by weight and by volume, a
+  shot stopped by hand that did not count, going back, a jam that paused it,
+  resuming, a restart of Decaid between two shots, and Follow Grinder updating
+  the tile.
+- **With the grind motor's own plugin and control code** turning a simulated
+  grinder: `scripts/test-with-motor.mjs`.
+- **Not yet verified:** on a real machine or a real grinder, whether the
+  defaults (a step of 0.2, higher is coarser) suit the ZD-19, and on the Decaid
+  and Streamline versions installed on the cafe's tablets. The long-press menu entries were
   checked against the skin's parser and by opening their pages directly, not
   by long-pressing in the skin.
 
@@ -158,7 +244,10 @@ every release.
 | `shot-check.reaplugin/manifest.json` | Plugin metadata, permissions, settings and endpoints |
 | `shot-check.reaplugin/plugin.js` | The plugin, including its page |
 | `scripts/check.mjs` | Validates the manifest and checks `plugin.js` parses |
-| `scripts/test.mjs` | The offline tests |
+| `scripts/test.mjs` | The offline tests; also runs `test-grind.mjs` |
+| `scripts/test-grind.mjs` | The tests for changing the grinder |
+| `scripts/test-with-motor.mjs` | The test together with the grind motor project |
+| `scripts/fake-decaid.mjs` | The fake Decaid, grinder and shots the tests use |
 | `.github/workflows/check.yml` | Runs both checks on every push and pull request |
 | `.github/workflows/release.yml` | Runs both checks, then builds and publishes a release |
 

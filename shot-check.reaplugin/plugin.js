@@ -1,18 +1,21 @@
 // Shot check: a Decaid plugin that judges every espresso against limits set
 // per profile, by shot time and by the flow at the end of the shot, and says
-// whether the grind should change.
+// whether the grind should change. For the profiles where someone switched it
+// on, it also sets a connected grinder to match.
 //
 // It reads the shot Decaid has stored, decides, and offers the result to the
 // Streamline skin through that skin's plugin-surfaces protocol (the `skin`
-// endpoint) and to its own page (the `ui` endpoint). It never touches the
-// machine and never changes a profile.
+// endpoint) and to its own page (the `ui` endpoint). The grinder is set through
+// Decaid, whichever plugin drives it. It never touches the machine and never
+// changes a profile.
 
 function createPlugin(host) {
   const ID = "shot-check.reaplugin";
-  const VERSION = "0.1.0";
+  const VERSION = "0.2.0";
   const API = "http://localhost:8080/api/v1";
   const RULES_KEY = "rules";
   const LAST_KEY = "last";
+  const GRIND_KEY = "grind";
 
   // A shot Decaid stores counts as "just pulled" only if this plugin saw the
   // machine in espresso this recently. Imports and restored backups also
@@ -34,7 +37,12 @@ function createPlugin(host) {
     flowSource: "machine", // or "scale"
     endWindow: 3,
     minShot: 5,
-    saveToShot: true
+    saveToShot: true,
+    grindStep: 0.2,
+    grindAgree: 2,
+    grindReach: 1,
+    countAllStops: false,
+    higherIsCoarser: true
   };
 
   function clampNumber(value, fallback, min, max) {
@@ -56,6 +64,11 @@ function createPlugin(host) {
         : "machine";
     settings.endWindow = clampNumber(given.EndWindowSeconds, 3, 0.5, 10);
     settings.minShot = clampNumber(given.MinShotSeconds, 5, 0, 30);
+    settings.grindStep = clampNumber(given.GrindStep, 0.2, 0.05, 10);
+    settings.grindAgree = Math.round(clampNumber(given.GrindAgree, 2, 1, 5));
+    settings.grindReach = clampNumber(given.GrindReach, 1, 0, 20);
+    settings.countAllStops = given.CountAllStops === true;
+    settings.higherIsCoarser = given.HigherIsCoarser !== false;
   }
 
   function flowUnit() {
@@ -475,23 +488,27 @@ function createPlugin(host) {
     return response.json();
   }
 
-  async function saveToShot(verdict) {
+  // What a shot keeps about the change it led to, also once that is undone.
+  function grindRecord(change) {
+    return change.by === "undo"
+      ? { from: change.to, to: change.from, by: change.undoes, undone: true }
+      : { from: change.from, to: change.to, by: change.by };
+  }
+
+  // `change` is the grind change this shot led to, if any.
+  async function saveToShot(verdict, change) {
     if (!settings.saveToShot || !verdict.shotId || verdict.result === "skipped") return;
-    const body = {
-      annotations: {
-        extras: {
-          shotCheck: {
-            version: 1,
-            result: verdict.result,
-            advice: verdict.advice,
-            seconds: verdict.seconds,
-            endFlow: verdict.endFlow,
-            flowUnit: verdict.flowUnit,
-            profile: verdict.profile
-          }
-        }
-      }
+    const shotCheck = {
+      version: 1,
+      result: verdict.result,
+      advice: verdict.advice,
+      seconds: verdict.seconds,
+      endFlow: verdict.endFlow,
+      flowUnit: verdict.flowUnit,
+      profile: verdict.profile
     };
+    if (change) shotCheck.grind = grindRecord(change);
+    const body = { annotations: { extras: { shotCheck: shotCheck } } };
     try {
       const response = await fetch(API + "/shots/" + encodeURIComponent(verdict.shotId), {
         method: "PUT",
@@ -535,6 +552,7 @@ function createPlugin(host) {
       showVerdict(verdict);
       log(verdict.headline + " " + shotId + " (" + verdict.lines.join(" ") + ")");
       await saveToShot(verdict);
+      await considerGrind(verdict, shot);
     } catch (error) {
       lastJudgedId = null;
       log("could not check shot " + shotId + ": " + error.message);
@@ -575,6 +593,7 @@ function createPlugin(host) {
         clearTimeout(fallbackTimer);
         fallbackTimer = null;
       }
+      if (!sending) grindNote = null; // the last shot's offer is out of date
       setPhase("running");
     } else if (before === "espresso") {
       lastEspressoAt = Date.now();
@@ -590,6 +609,438 @@ function createPlugin(host) {
     if (typeof shotId !== "string" || !shotId) return;
     if (Date.now() - lastEspressoAt > LIVE_SHOT_MS) return; // an import, not a pull
     judgeLiveShot(shotId);
+  }
+
+  // --- Changing the grind ----------------------------------------------------
+
+  // What a shot's advice may do is chosen per profile. "off": advice only.
+  // "ask": the dashboard offers the new number and a tap sends it. "auto": it
+  // is sent once enough shots agree, within reach of the number a person chose.
+  const MODES = ["off", "ask", "auto"];
+  // The stops that make a shot's time mean something: the app ended it at the
+  // planned weight or volume.
+  const PLANNED_STOPS = ["targetWeight", "targetVolume"];
+  const DEFAULT_GRINDER_STEP = 0.1;
+  const ARRIVAL_POLL_MS = 500;
+  const ARRIVAL_LIMIT_MS = 60000;
+  const ANSWER_LIMIT_MS = 4000; // the skin gives up on a tap after 5 s
+
+  let grind = {
+    grinderId: null,   // the one grinder this plugin may set
+    paused: null,      // why changes stopped, until a person resumes
+    modes: {},         // profile title -> "ask" or "auto"
+    trails: {},        // profile title -> { anchor: what a person chose, from, at: the last change }
+    streak: null,      // { key, advice, count }: shots in a row that agree
+    lastChange: null   // { from, to, by, profile, shotId }
+  };
+  let grindLoaded = false;
+  let grindLoading = null;
+  let grindSaves = Promise.resolve();
+  // What became of the last shot's advice: { kind, from, to, text, ... }, with
+  // kind "count", "offer", "sending", "done" or "held".
+  let grindNote = null;
+  let sending = false;
+  let unloaded = false;
+  let liveRecipe = null; // of the last workflow Decaid announced
+
+  function isNumber(value) {
+    return typeof value === "number" && isFinite(value);
+  }
+
+  function round2(number) {
+    return Math.round(number * 100) / 100;
+  }
+
+  // A grind setting is text; only a plain number can be stepped.
+  function settingNumber(value) {
+    const text = String(value === undefined || value === null ? "" : value).trim();
+    return /^\d+(\.\d+)?$/.test(text) ? Number(text) : null;
+  }
+
+  // The same position, as far as a grinder with this step can tell.
+  function near(a, b, step) {
+    return isNumber(a) && isNumber(b) && Math.abs(a - b) <= step / 2 + 0.001;
+  }
+
+  function entryOf(map, key) {
+    return key && Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
+  }
+
+  function modeOf(profile) {
+    return entryOf(grind.modes, profile) || "off";
+  }
+
+  function isChange(value) {
+    return !!value && typeof value === "object" && isNumber(value.from) && isNumber(value.to) &&
+      typeof value.by === "string" && typeof value.profile === "string";
+  }
+
+  // A damaged entry is dropped and the rest is kept, as with the limits. What
+  // is dropped always means less is done, never more.
+  function adoptStoredGrind(stored) {
+    const given = stored && typeof stored === "object" ? stored : {};
+    const modes = {};
+    const trails = {};
+    for (const title of Object.keys(given.modes || {})) {
+      if (MODES.indexOf(given.modes[title]) > 0) modes[title] = given.modes[title];
+    }
+    for (const title of Object.keys(given.trails || {})) {
+      const trail = given.trails[title];
+      if (trail && isNumber(trail.anchor) && isNumber(trail.from) && isNumber(trail.at)) {
+        trails[title] = { anchor: trail.anchor, from: trail.from, at: trail.at };
+      }
+    }
+    const streak = given.streak;
+    grind = {
+      grinderId: typeof given.grinderId === "string" ? given.grinderId : null,
+      paused: typeof given.paused === "string" ? given.paused : null,
+      modes: modes,
+      trails: trails,
+      streak: streak && typeof streak.key === "string" && isNumber(streak.count) ? streak : null,
+      lastChange: isChange(given.lastChange) ? given.lastChange : null
+    };
+  }
+
+  function loadGrind() {
+    if (grindLoaded) return Promise.resolve(true);
+    if (!grindLoading) {
+      grindLoading = storageRead(GRIND_KEY).then(function (stored) {
+        grindLoading = null;
+        if (stored === undefined) return false;
+        adoptStoredGrind(stored);
+        grindLoaded = true;
+        return true;
+      });
+    }
+    return grindLoading;
+  }
+
+  // Changes what is remembered, one change after the other. It only counts once
+  // Decaid has stored it. `update` gets the current values and returns new ones.
+  function keepGrind(update) {
+    const save = grindSaves.then(async function () {
+      const next = Object.assign({}, grind, update(grind));
+      await storageWrite(GRIND_KEY, next);
+      grind = next;
+    });
+    grindSaves = save.catch(function () {});
+    return save;
+  }
+
+  // Gives up on work that takes too long. Nothing else would: a request to
+  // Decaid has no time limit of its own.
+  function withLimit(work, ms, message) {
+    return new Promise(function (resolve, reject) {
+      const timer = setTimeout(function () { reject(new Error(message)); }, ms);
+      work.then(resolve, reject).then(function () { clearTimeout(timer); });
+    });
+  }
+
+  function showGrind(note) {
+    grindNote = note;
+    changed();
+  }
+
+  async function grinderJson(path) {
+    const response = await fetch(API + path);
+    if (response.status === 503) throw new Error("No grinder is connected.");
+    if (!response.ok) throw new Error("Decaid could not read the grinder (HTTP " + response.status + ").");
+    return response.json();
+  }
+
+  // The connected grinder: its range, and the number it is at, or null while it
+  // moves or does not know. Throws an Error whose message can be shown.
+  async function readGrinder() {
+    const info = await grinderJson("/grinder/info");
+    const snapshot = await grinderJson("/grinder/state");
+    if (snapshot && snapshot.state === "error") throw new Error("The grinder reports a problem.");
+    const control = info && info.controls && info.controls.grindSetting;
+    if (!control || control.kind !== "numeric" || !isNumber(control.min) || !isNumber(control.max)) {
+      throw new Error("The grinder has not told Decaid its range. Finish setting it up first.");
+    }
+    if (typeof info.deviceId !== "string" || !info.deviceId) {
+      throw new Error("Decaid does not say which grinder is connected.");
+    }
+    return {
+      id: info.deviceId,
+      min: control.min,
+      max: control.max,
+      step: isNumber(control.step) && control.step > 0 ? control.step : DEFAULT_GRINDER_STEP,
+      setting: snapshot && snapshot.state === "idle" ? settingNumber(snapshot.setting) : null
+    };
+  }
+
+  async function readOwnGrinder() {
+    const now = await withLimit(readGrinder(), ANSWER_LIMIT_MS, "The grinder is not answering.");
+    if (now.id !== grind.grinderId) {
+      throw new Error("A different grinder is connected than the one Shot check was set up with.");
+    }
+    if (now.setting === null) throw new Error("The grinder is moving or does not know its number.");
+    return now;
+  }
+
+  // What a grind number belongs to.
+  function recipeOf(workflow) {
+    const context = (workflow && workflow.context) || {};
+    return {
+      profile: cleanTitle(workflow && workflow.profile && workflow.profile.title),
+      beans: JSON.stringify([
+        context.beanBatchId || null, context.coffeeRoaster || null, context.coffeeName || null
+      ]),
+      grind: settingNumber(context.grinderSetting)
+    };
+  }
+
+  // One step in the direction of the advice, on the grinder's own steps.
+  function stepFrom(setting, advice, grinderStep) {
+    const steps = Math.max(1, Math.round(settings.grindStep / grinderStep));
+    const up = (advice === "coarser") === settings.higherIsCoarser;
+    return round2((Math.round(setting / grinderStep) + (up ? steps : -steps)) * grinderStep);
+  }
+
+  // Whether the grinder is where a change of this plugin left it, or somewhere
+  // along that change if it did not get there.
+  function isOnTrail(trail, now) {
+    const slack = now.step / 2 + 0.001;
+    return now.setting >= Math.min(trail.from, trail.at) - slack &&
+      now.setting <= Math.max(trail.from, trail.at) + slack;
+  }
+
+  // The number a person last chose. If no change of this plugin explains where
+  // the grinder is, someone has set it since, and that is it. A change made for
+  // another profile explains it too: nobody chose that number for this one.
+  function anchorOf(profile, now) {
+    const own = entryOf(grind.trails, profile);
+    if (own && isOnTrail(own, now)) return own.anchor;
+    return Object.keys(grind.trails)
+      .map(function (title) { return grind.trails[title]; })
+      .filter(function (trail) { return isOnTrail(trail, now); })
+      .reduce(function (furthest, trail) {
+        const further = Math.abs(trail.anchor - now.setting) > Math.abs(furthest - now.setting);
+        return further ? trail.anchor : furthest;
+      }, now.setting);
+  }
+
+  function streakKeyOf(recipe) {
+    return JSON.stringify([recipe.profile, recipe.beans, recipe.grind]);
+  }
+
+  // Counts shots in a row that agree. Anything else in between starts again.
+  async function countShot(recipe, advice) {
+    const key = streakKeyOf(recipe);
+    const streak = grind.streak;
+    const agrees = streak && streak.key === key && streak.advice === advice;
+    const count = agrees ? streak.count + 1 : 1;
+    await keepGrind(function () { return { streak: { key: key, advice: advice, count: count } }; });
+    return count;
+  }
+
+  // What to do with the advice of a shot that was just pulled. Never throws:
+  // whatever holds a change back is shown, and the verdict stands.
+  async function considerGrind(verdict, shot) {
+    try {
+      if (grindNote && !sending) showGrind(null);
+      if (!(await loadGrind())) return;
+      if (grind.streak && grind.streak.key !== streakKeyOf(recipeOf(shot.workflow))) {
+        await keepGrind(function () { return { streak: null }; });
+      }
+      const mode = modeOf(verdict.profile);
+      if (mode === "off" || verdict.result === "skipped" || grind.paused) return;
+      const note = await planGrind(mode, verdict, shot);
+      if (note) showGrind(note);
+    } catch (error) {
+      log("grind left alone: " + error.message);
+      showGrind({ kind: "held", text: error.message });
+    }
+  }
+
+  // Sends an automatic change, or returns the note that explains why not.
+  async function planGrind(mode, verdict, shot) {
+    const advice = verdict.advice;
+    const recipe = recipeOf(shot.workflow);
+    const planned = settings.countAllStops || PLANNED_STOPS.indexOf(shot.stopReason) >= 0;
+    if (advice !== "finer" && advice !== "coarser") {
+      if (planned && grind.streak) await keepGrind(function () { return { streak: null }; });
+      return null;
+    }
+    if (mode === "auto") {
+      if (!planned) {
+        return {
+          kind: "held",
+          text: "This shot was not stopped by weight or volume, so it does not count."
+        };
+      }
+      const count = await countShot(recipe, advice);
+      if (count < settings.grindAgree) {
+        return {
+          kind: "count", count: count,
+          text: count + " of " + settings.grindAgree + " shots in a row say grind " + advice + "."
+        };
+      }
+    }
+
+    const now = await readOwnGrinder();
+    if (recipe.grind === null) throw new Error("The shot has no grind number, so there is nothing to step from.");
+    if (!near(recipe.grind, now.setting, now.step)) {
+      throw new Error(
+        "The shot was recorded with grind " + recipe.grind + ", but the grinder is at " +
+        now.setting + ". If nobody moved it, switch on Follow Grinder in Streamline."
+      );
+    }
+    if (!sameRecipe(recipeOf(await getJson("/workflow")), recipe)) throw new Error(RECIPE_CHANGED);
+    const to = stepFrom(now.setting, advice, now.step);
+    if (to < now.min) throw new Error("That would pass the lowest number the grinder allows (" + now.min + ").");
+    if (to > now.max) throw new Error("That would pass the highest number the grinder allows (" + now.max + ").");
+
+    const change = {
+      from: now.setting, to: to, by: "auto",
+      profile: recipe.profile, beans: recipe.beans, shotId: verdict.shotId
+    };
+    const anchor = anchorOf(recipe.profile, now);
+    const inReach = Math.abs(to - anchor) <= settings.grindReach + 0.001;
+    if (mode === "auto" && inReach) {
+      await changeGrind(change);
+      return null;
+    }
+    return {
+      kind: "offer", from: change.from, to: to, step: now.step,
+      change: Object.assign({}, change, { by: "tap" }),
+      text: mode === "auto"
+        ? "That is more than " + settings.grindReach + " from " + anchor + ", the number last set by a person, so it asks first."
+        : "Grind " + advice + ": " + change.from + " to " + to + "."
+    };
+  }
+
+  const STILL_SETTING = "The grinder is still being set.";
+  const RECIPE_CHANGED = "The profile or the beans were changed after this shot.";
+
+  function sameRecipe(a, b) {
+    return a.profile === b.profile && a.beans === b.beans;
+  }
+
+  // The last look before the grinder is told. Reading the grinder and storing
+  // the change take time, and a person may have done something meanwhile. An
+  // undo is asked for by a person just now, whatever the recipe or the mode.
+  function objectionTo(change) {
+    if (unloaded) return "Shot check was switched off.";
+    if (machineState === "espresso") return "Wait until the shot has finished.";
+    if (grind.paused) return "Grind changes are paused.";
+    if (change.by === "undo") return null;
+    const mode = modeOf(change.profile);
+    if (mode === "off" || (change.by === "auto" && mode !== "auto")) return "The mode was changed.";
+    return liveRecipe && !sameRecipe(liveRecipe, change) ? RECIPE_CHANGED : null;
+  }
+
+  // Starts one change. Resolves once the grinder may be told; the move itself
+  // goes on in `deliver`. Throws, with nothing sent, if it must not happen.
+  async function changeGrind(change) {
+    if (sending) throw new Error(STILL_SETTING);
+    sending = true;
+    let now;
+    try {
+      now = await readOwnGrinder();
+      const early = objectionTo(change);
+      if (early) throw new Error(early);
+      if (!near(now.setting, change.from, now.step)) {
+        throw new Error("The grinder's number was changed in the meantime.");
+      }
+      // Remembered before it is sent, so a restart halfway cannot lose track of
+      // how far this plugin has gone by itself.
+      await keepGrind(function (kept) {
+        const anchor = change.by === "auto" ? anchorOf(change.profile, now) : change.to;
+        return {
+          streak: null,
+          lastChange: change,
+          trails: Object.assign({}, kept.trails, {
+            [change.profile]: { anchor: anchor, from: change.from, at: change.to }
+          })
+        };
+      });
+      const late = objectionTo(change);
+      if (late) throw new Error(late);
+    } catch (error) {
+      sending = false;
+      throw error;
+    }
+    showGrind({ kind: "sending", from: change.from, to: change.to, text: "Setting the grinder to " + change.to + "." });
+    deliver(change, now);
+  }
+
+  // Tells the grinder and waits until it reports the number. Never throws: any
+  // problem pauses further changes until a person has looked.
+  async function deliver(change, grinder) {
+    const trip = { to: change.to, id: grinder.id, step: grinder.step, over: false };
+    try {
+      await withLimit(
+        putSetting(change.to).then(function () { return arrival(trip); }),
+        ARRIVAL_LIMIT_MS,
+        "It did not arrive within " + ARRIVAL_LIMIT_MS / 1000 + " seconds."
+      );
+      if (unloaded) return;
+      sending = false;
+      log("grind " + change.from + " -> " + change.to + " (" + change.by + ")");
+      showGrind({
+        kind: "done", from: change.from, to: change.to,
+        text: "The grinder was set from " + change.from + " to " + change.to + "."
+      });
+      if (last && last.shotId === change.shotId) await saveToShot(last, change);
+    } catch (error) {
+      trip.over = true;
+      if (unloaded) return;
+      log("grind change failed: " + error.message);
+      const reason = "Setting the grinder to " + change.to + " did not work. " + error.message;
+      try {
+        await keepGrind(function () { return { paused: reason }; });
+      } catch (failure) {
+        // Not stored, but it must still stop changes until a restart.
+        grind = Object.assign({}, grind, { paused: reason });
+        log("could not store the pause: " + failure.message);
+      }
+      sending = false;
+      showGrind(null);
+    }
+  }
+
+  async function putSetting(number) {
+    const response = await fetch(API + "/grinder/setting", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ setting: String(number) })
+    });
+    if (response.ok) return;
+    let reason = "HTTP " + response.status;
+    try {
+      const body = await response.json();
+      if (body && typeof body.error === "string" && body.error) reason = body.error;
+    } catch (error) {
+      log("the grinder's refusal had no text: " + error.message);
+    }
+    throw new Error(reason);
+  }
+
+  // Asks until the grinder is there, or until nobody waits for it any more.
+  async function arrival(trip) {
+    while (!trip.over && !unloaded) {
+      const now = await readGrinder();
+      if (now.id !== trip.id) throw new Error("Another grinder was connected meanwhile.");
+      if (near(now.setting, trip.to, trip.step)) return;
+      await new Promise(function (resolve) { setTimeout(resolve, ARRIVAL_POLL_MS); });
+    }
+  }
+
+  // An offer belongs to the recipe and the number it was made for.
+  function withdrawStaleOffer() {
+    if (!grindNote || grindNote.kind !== "offer") return;
+    const same = sameRecipe(liveRecipe, grindNote.change) &&
+      (liveRecipe.grind === null || near(liveRecipe.grind, grindNote.from, grindNote.step));
+    if (!same) showGrind(null);
+  }
+
+  function undoOf(now) {
+    const change = grind.lastChange;
+    if (!change || change.by === "undo" || sending || grind.paused || !now) return null;
+    if (now.id !== grind.grinderId || !near(now.setting, change.to, now.step)) return null;
+    return Object.assign({}, change, { from: change.to, to: change.from, by: "undo", undoes: change.by });
   }
 
   // --- The Streamline `skin` answer -------------------------------------------
@@ -616,24 +1067,43 @@ function createPlugin(host) {
     const value = useFlow
       ? show(last.endFlow) + " " + last.flowUnit
       : show(last.seconds) + " s";
-    const grindWords = { finer: "Finer", coarser: "Coarser", none: "No change", check: "Check" };
-    const grind = last.advice
-      ? {
-          text: grindWords[last.advice],
-          color: last.advice === "none" ? "ongoing" : "amber"
-        }
-      : null;
     const failed = last.result === "fail";
     let color = "ongoing";
     if (failed) color = "red";
     else if (last.advice && last.advice !== "none") color = "amber";
+    const grindShown = grindCell();
     let summary = last.headline + " \u00b7 " + value;
     if (last.advice && last.advice !== "none") {
       summary += " \u00b7 " + (last.advice === "check" ? "check" : "grind " + last.advice);
     }
     return {
-      label: "Shot " + last.headline, text: value, color: color, grind: grind, summary: summary
+      label: "Shot " + last.headline, text: value, color: color, grind: grindShown, summary: summary
     };
+  }
+
+  // The Grind cell of the info row: the advice, or what became of it. Null when
+  // the last shot gave none.
+  function grindCell() {
+    const words = { finer: "Finer", coarser: "Coarser", none: "No change", check: "Check" };
+    const advice = entryOf(words, last.advice);
+    if (!advice) return null;
+    const cell = function (label, text, color, action) {
+      return { label: label, text: text, color: color, action: action || OPEN_MAIN };
+    };
+    if (grind.paused && modeOf(last.profile) !== "off") return cell("Grind paused", advice, "red");
+    const note = grindNote;
+    const step = note && isNumber(note.to) ? note.from + " \u2192 " + note.to : "";
+    if (note && note.kind === "offer") {
+      return cell("Tap to set", step, "amber", {
+        type: "call", endpoint: "grind", field: "apply", value: note.to
+      });
+    }
+    if (note && note.kind === "sending") return cell("Grind", "Setting " + note.to, "amber");
+    if (note && note.kind === "done") return cell("Grind set", step, "ongoing");
+    if (note && note.kind === "count") {
+      return cell("Grind", advice + " " + note.count + " of " + settings.grindAgree, "amber");
+    }
+    return cell("Grind", advice, last.advice === "none" ? "ongoing" : "amber");
   }
 
   // Built from memory only, so it answers at once and never needs the machine.
@@ -651,7 +1121,8 @@ function createPlugin(host) {
       ];
       if (shown.grind) {
         cells.push({
-          label: "Grind", text: shown.grind.text, color: shown.grind.color, action: OPEN_MAIN
+          label: shown.grind.label, text: shown.grind.text, color: shown.grind.color,
+          action: shown.grind.action
         });
       }
       cells.push({ cell: "weight", goal: false, end: true });
@@ -776,6 +1247,123 @@ function createPlugin(host) {
     return json(200, rulesAnswer(profile));
   }
 
+  // --- The `grind` endpoint: GET says how things stand, POST does one thing.
+
+  async function grindAnswer(profile) {
+    const answer = {
+      profile: profile,
+      mode: modeOf(profile),
+      paused: grind.paused,
+      sending: sending,
+      agree: settings.grindAgree,
+      reach: settings.grindReach,
+      note: grindNote
+        ? { kind: grindNote.kind, from: grindNote.from, to: grindNote.to, text: grindNote.text }
+        : null,
+      undo: null,
+      grinder: null,
+      otherGrinder: false,
+      problem: null,
+      hint: null
+    };
+    try {
+      const now = await readGrinder();
+      answer.grinder = { setting: now.setting, min: now.min, max: now.max };
+      answer.otherGrinder = grind.grinderId !== null && now.id !== grind.grinderId;
+      const undo = undoOf(now);
+      if (undo) answer.undo = { from: undo.from, to: undo.to };
+      const tile = recipeOf(await getJson("/workflow")).grind;
+      if (answer.mode !== "off" && !sending && now.setting !== null && !near(tile, now.setting, now.step)) {
+        answer.hint = "The Grind tile does not show the grinder's number. Switch on Follow Grinder in " +
+          "Streamline, under Settings, Connections, Grinder.";
+      }
+    } catch (error) {
+      answer.problem = error.message;
+    }
+    return answer;
+  }
+
+  async function chooseMode(body) {
+    const profile = cleanTitle(body.profile);
+    if (MODES.indexOf(body.mode) < 0 || !profile) return json(400, { error: "Name a profile and a mode." });
+    // The first profile that may change the grind also settles which grinder.
+    const id = grind.grinderId || (body.mode === "off" ? null : (await readGrinder()).id);
+    await keepGrind(function (kept) {
+      const modes = Object.assign({}, kept.modes);
+      if (body.mode === "off") delete modes[profile];
+      else modes[profile] = body.mode;
+      return { modes: modes, grinderId: id, streak: null };
+    });
+    showGrind(null);
+    return json(200, await grindAnswer(profile));
+  }
+
+  // The connected grinder becomes the one to set. Its numbers are its own, so
+  // everything remembered about the other one goes.
+  async function useGrinder() {
+    if (sending) throw new Error(STILL_SETTING);
+    const id = (await readGrinder()).id;
+    await keepGrind(function () {
+      return { grinderId: id, trails: {}, streak: null, lastChange: null, paused: null };
+    });
+    showGrind(null);
+    return json(200, await grindAnswer(currentProfile));
+  }
+
+  async function resumeGrind() {
+    await keepGrind(function () { return { paused: null, streak: null }; });
+    showGrind(null);
+    return json(200, await grindAnswer(currentProfile));
+  }
+
+  // Answers as soon as the change is on its way: the skin gives up after 5 s.
+  async function applyOffer(number) {
+    const offer = grindNote && grindNote.kind === "offer" ? grindNote : null;
+    if (!offer || offer.to !== number || grind.paused) {
+      return json(409, { error: "That change is no longer on offer." });
+    }
+    await changeGrind(offer.change);
+    return json(200, await grindAnswer(offer.change.profile));
+  }
+
+  async function undoChange() {
+    if (sending) throw new Error(STILL_SETTING);
+    if (grind.paused) throw new Error("Grind changes are paused. Resume them first.");
+    const undo = undoOf(await readOwnGrinder());
+    if (!undo) return json(409, { error: "There is no change to undo." });
+    await changeGrind(undo);
+    return json(200, await grindAnswer(undo.profile));
+  }
+
+  async function handleGrind(request) {
+    if (request.method !== "GET" && request.method !== "POST") {
+      return json(405, { error: "GET or POST required" });
+    }
+    if (!(await loadGrind())) {
+      return json(503, { error: "Decaid's storage is not answering. Try again." });
+    }
+    if (request.method === "GET") {
+      let profile;
+      try {
+        profile = await profileOf(request.query);
+      } catch (error) {
+        return json(404, { error: "Could not find that profile." });
+      }
+      return json(200, await grindAnswer(profile));
+    }
+    const body = request.body && typeof request.body === "object" ? request.body : {};
+    try {
+      if (body.mode !== undefined) return await chooseMode(body);
+      if (isNumber(body.apply)) return await applyOffer(body.apply);
+      if (body.undo === true) return await undoChange();
+      if (body.resume === true) return await resumeGrind();
+      if (body.useGrinder === true) return await useGrinder();
+    } catch (error) {
+      return json(409, { error: error.message });
+    }
+    return json(400, { error: "Nothing to do." });
+  }
+
   // Judges a stored shot on request, without changing what the dashboard
   // shows: the page uses it for a shot picked from the history.
   async function handleCheck(request) {
@@ -867,6 +1455,8 @@ function createPlugin(host) {
       "font:inherit;font-weight:700;padding:8px 18px}" +
       "button.ghost{min-height:46px;border:1px solid var(--line);border-radius:12px;background:transparent;" +
       "color:var(--text);font:inherit;font-weight:600;padding:8px 14px}" +
+      "#grind-now{font-weight:700;margin:0 0 6px}#grind-why{margin:0 0 8px}#grind-why.bad{color:var(--bad)}" +
+      "#grind .actions{margin:0 0 12px}#grind .tabs{margin-bottom:0}" +
       "button:disabled{opacity:.5}#note{font-size:14px;color:var(--muted);flex:1;min-width:120px}" +
       "#note.bad{color:var(--bad)}[hidden]{display:none!important}";
 
@@ -968,6 +1558,48 @@ function createPlugin(host) {
       "if(url.protocol==='http:'||url.protocol==='https:')target=url.href;}catch(error){}}" +
       "location.assign(target||'/');});" +
       "window.addEventListener('resize',size);" +
+      // The grinder box. Only the main view is about the last shot; the limits
+      // view only chooses the mode of the profile that was picked.
+      "var MODES={off:'Advice only. The grinder is never changed.'," +
+      "ask:'After a shot, the dashboard shows the new number. Tap it to set the grinder.'};" +
+      "function autoText(state){return 'After '+state.agree+(state.agree===1?' shot':' shots in a row')+" +
+      "' with the same advice, the grinder is set by itself, at most '+state.reach+' from the number you last set.';}" +
+      "var grindBusy=false;var offered=null;" +
+      "function showIf(id,on,text){$(id).hidden=!on;if(on&&text)$(id).textContent=text;}" +
+      "function paintGrind(state){" +
+      "$('grind').hidden=view==='shot'||!state.profile;" +
+      "var main=view==='main';var now=state.grinder;var noted=main&&state.note;" +
+      "$('grind-now').textContent=!now?state.problem:state.sending||now.setting===null?'The grinder is moving\u2026'" +
+      ":'The grinder is at '+now.setting+' ('+now.min+' to '+now.max+')';" +
+      "var why=state.paused||(noted&&state.note.text)||state.hint||'';" +
+      "$('grind-why').textContent=why;$('grind-why').hidden=!why;$('grind-why').className=state.paused?'bad':'';" +
+      "offered=noted&&state.note.kind==='offer'&&!state.paused?state.note.to:null;" +
+      "showIf('grind-apply',offered!==null,'Set the grinder to '+offered);" +
+      "showIf('grind-undo',main&&!!state.undo,state.undo?'Back to '+state.undo.to:'');" +
+      "showIf('grind-resume',!!state.paused);showIf('grind-use',state.otherGrinder);" +
+      "['off','ask','auto'].forEach(function(mode){" +
+      "$('mode-'+mode).setAttribute('aria-pressed',state.mode===mode?'true':'false');});" +
+      "$('mode-hint').textContent=state.mode==='auto'?autoText(state):MODES[state.mode];" +
+      "size();}" +
+      // The last shot goes first: a page left open must not show one shot's
+      // verdict next to what another one led to.
+      "var shown='';function refreshLast(){if(view!=='main')return Promise.resolve();" +
+      "return api('state').then(function(state){var now=JSON.stringify([state.last,state.phase]);" +
+      "if(now!==shown){shown=now;paintVerdict(state.last,state.phase);}});}" +
+      "function refreshGrind(){if(grindBusy||!info||view==='shot')return Promise.resolve();" +
+      "return refreshLast().then(function(){" +
+      "return api('grind'+(info.profile?'?profile='+encodeURIComponent(info.profile):''));})" +
+      ".then(function(state){if(!grindBusy)paintGrind(state);}).catch(function(){});}" +
+      "function doGrind(body){if(grindBusy)return;grindBusy=true;note('');" +
+      "api('grind',body).then(function(state){grindBusy=false;paintGrind(state);})" +
+      ".catch(function(error){grindBusy=false;note(error.message||'That did not work',true);" +
+      "return refreshGrind();}).then(size);}" +
+      "['off','ask','auto'].forEach(function(mode){$('mode-'+mode).addEventListener('click',function(){" +
+      "if(info&&info.profile)doGrind({mode:mode,profile:info.profile});});});" +
+      "$('grind-apply').addEventListener('click',function(){if(offered!==null)doGrind({apply:offered});});" +
+      "$('grind-undo').addEventListener('click',function(){doGrind({undo:true});});" +
+      "$('grind-resume').addEventListener('click',function(){doGrind({resume:true});});" +
+      "$('grind-use').addEventListener('click',function(){doGrind({useGrinder:true});});" +
       // What to show first depends on how the page was opened.
       "function start(){" +
       "if(view==='limits'){$('result').hidden=true;$('title').textContent='Shot check limits';" +
@@ -979,7 +1611,8 @@ function createPlugin(host) {
       "info={profile:state.profile};return loadRules();});}" +
       "post({type:'streamline:ready'});size();" +
       "start().catch(function(error){if(!info||!info.rule)$('save').disabled=true;" +
-      "note(error.message||'Could not load',true);}).then(size);" +
+      "note(error.message||'Could not load',true);}).then(refreshGrind).then(size);" +
+      "setInterval(refreshGrind,2000);" +
       "})();";
 
     return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" +
@@ -990,6 +1623,18 @@ function createPlugin(host) {
       "<div class=\"box\" id=\"result\"><h2 id=\"result-title\">Last shot</h2>" +
       "<p class=\"sub\" id=\"shot-of\"></p>" +
       "<p id=\"headline\"></p><ul id=\"lines\"></ul><p id=\"advice\"></p></div>" +
+      "<div class=\"box\" id=\"grind\" hidden><h2>Grinder</h2>" +
+      "<p id=\"grind-now\"></p><p id=\"grind-why\" hidden></p>" +
+      "<div class=\"actions\">" +
+      "<button type=\"button\" class=\"go\" id=\"grind-apply\" hidden></button>" +
+      "<button type=\"button\" class=\"ghost\" id=\"grind-undo\" hidden></button>" +
+      "<button type=\"button\" class=\"go\" id=\"grind-resume\" hidden>Resume grind changes</button>" +
+      "<button type=\"button\" class=\"ghost\" id=\"grind-use\" hidden>Use this grinder</button></div>" +
+      "<div class=\"tabs\">" +
+      "<button type=\"button\" class=\"tab\" id=\"mode-off\" aria-pressed=\"true\">Advice only</button>" +
+      "<button type=\"button\" class=\"tab\" id=\"mode-ask\" aria-pressed=\"false\">Tap to apply</button>" +
+      "<button type=\"button\" class=\"tab\" id=\"mode-auto\" aria-pressed=\"false\">Automatic</button></div>" +
+      "<p class=\"hint\" id=\"mode-hint\"></p></div>" +
       "<div class=\"box\"><h2>Limits</h2>" +
       "<div class=\"tabs\"><button type=\"button\" class=\"tab\" id=\"tab-profile\" aria-pressed=\"true\" hidden></button>" +
       "<button type=\"button\" class=\"tab\" id=\"tab-default\" aria-pressed=\"false\">All other profiles</button></div>" +
@@ -1021,6 +1666,7 @@ function createPlugin(host) {
       loadRules().then(function (loaded) {
         if (!loaded) log("storage did not answer at load; limits are read again on first use");
       });
+      loadGrind();
       storageRead(LAST_KEY).then(function (stored) {
         // Only if nothing newer arrived while the read was out.
         if (stored && typeof stored === "object" && typeof stored.result === "string" &&
@@ -1034,6 +1680,7 @@ function createPlugin(host) {
     },
 
     onUnload() {
+      unloaded = true;
       if (fallbackTimer) {
         clearTimeout(fallbackTimer);
         fallbackTimer = null;
@@ -1063,6 +1710,8 @@ function createPlugin(host) {
         case "workflowUpdated": {
           const title = cleanTitle(payload && payload.profile && payload.profile.title);
           if (title !== currentProfile) currentProfile = title;
+          liveRecipe = recipeOf(payload);
+          withdrawStaleOffer();
           break;
         }
         case "storageRead": {
@@ -1095,6 +1744,7 @@ function createPlugin(host) {
         else if (request.endpoint === "ui") answer = handleUi(request);
         else if (request.endpoint === "rules") answer = await handleRules(request);
         else if (request.endpoint === "check") answer = await handleCheck(request);
+        else if (request.endpoint === "grind") answer = await handleGrind(request);
         else answer = json(404, { error: "Unknown endpoint" });
       } catch (error) {
         log("request failed: " + ((error && error.message) || error));

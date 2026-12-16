@@ -5,194 +5,9 @@
 //   node scripts/test.mjs
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-
-const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const dir = join(root, "shot-check.reaplugin");
-const source = readFileSync(join(dir, "plugin.js"), "utf8");
-const manifest = JSON.parse(readFileSync(join(dir, "manifest.json"), "utf8"));
-
-// The plugin's waits (15 s before it looks for an unannounced shot, 2 to 3 s
-// for storage) run 100 times faster here.
-const SPEED = 100;
-const fastTimeout = (fn, ms) => setTimeout(fn, ms / SPEED);
-const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-// --- A fake Decaid -----------------------------------------------------------
-
-// One stored shot, sampled ten times a second: `prepare` seconds of the
-// machine getting ready, then preinfusion, then pouring. `flow` and
-// `weightFlow` are functions of the seconds since the pour began.
-function makeShot(options = {}) {
-  const {
-    id = "shot-" + Math.random().toString(16).slice(2, 10),
-    seconds = 28,
-    prepare = 2,
-    preinfusion = 0,
-    flow = () => 2,
-    weightFlow = () => 1.8,
-    scale = true,
-    profile = "House espresso",
-    stopReason = "targetWeight",
-    createdAt = new Date().toISOString(),
-  } = options;
-  const start = Date.UTC(2026, 0, 5, 9, 0, 0);
-  const stamp = (ms) => new Date(start + ms).toISOString().replace("Z", "000");
-  const measurements = [];
-  const total = Math.round((prepare + seconds) * 10);
-  for (let i = 0; i <= total; i++) {
-    const at = i / 10;
-    const pouring = at - prepare;
-    let substate = "preparingForShot";
-    if (pouring >= 0) substate = pouring < preinfusion ? "preinfusion" : "pouring";
-    measurements.push({
-      machine: {
-        timestamp: stamp(i * 100),
-        state: { state: "espresso", substate },
-        flow: pouring >= 0 ? flow(pouring) : 4.6,
-        pressure: 8,
-      },
-      scale: scale
-        ? { timestamp: stamp(i * 100), weight: 0, weightFlow: pouring >= 0 ? weightFlow(pouring) : 0 }
-        : null,
-      volume: 0,
-    });
-  }
-  return {
-    id,
-    timestamp: stamp(0),
-    createdAt,
-    updatedAt: createdAt,
-    measurements,
-    workflow: { profile: { title: profile, steps: [] }, context: {} },
-    annotations: {},
-    stopReason,
-  };
-}
-
-// Loads the plugin against a fake host. `stored` is what Decaid's plugin
-// storage already holds; `storage: false` leaves the host without storage.
-async function load(settings, options = {}) {
-  const kept = options.kept || new Map(Object.entries(options.stored || {}));
-  const shots = new Map();
-  const world = {
-    kept,
-    shots,
-    emitted: [],
-    requests: [],
-    puts: [],
-    latest: null,
-    workflowTitle: "House espresso",
-    profiles: new Map(),
-    plugin: null,
-  };
-  const reply = (status, body) => ({
-    ok: status >= 200 && status < 300,
-    status,
-    statusText: "",
-    text: async () => JSON.stringify(body),
-    json: async () => body,
-  });
-  const fakeFetch = async (url, init = {}) => {
-    const method = init.method || "GET";
-    const path = String(url).replace("http://localhost:8080/api/v1", "");
-    world.requests.push(method + " " + path);
-    if (method === "PUT" && path.startsWith("/shots/")) {
-      world.puts.push({ id: decodeURIComponent(path.slice(7)), body: JSON.parse(init.body) });
-      return reply(200, {});
-    }
-    if (path === "/shots/latest") {
-      if (!world.latest) return reply(404, { error: "none" });
-      const { measurements, ...rest } = world.latest;
-      return reply(200, rest);
-    }
-    if (path.startsWith("/shots/")) {
-      const shot = shots.get(decodeURIComponent(path.slice(7)));
-      return shot ? reply(200, shot) : reply(404, { error: "none" });
-    }
-    if (path === "/workflow") return reply(200, { profile: { title: world.workflowTitle } });
-    if (path.startsWith("/profiles/")) {
-      const title = world.profiles.get(decodeURIComponent(path.slice(10)));
-      return title ? reply(200, { id: "x", profile: { title } }) : reply(404, {});
-    }
-    return reply(404, {});
-  };
-  const host = {
-    log: () => {},
-    emit: (name, payload) => world.emitted.push({ name, payload }),
-    devices: {},
-  };
-  if (options.storage !== false) {
-    host.storage = (command) => {
-      if (command.type === "read") {
-        const value = kept.has(command.key) ? kept.get(command.key) : null;
-        queueMicrotask(() =>
-          world.plugin.onEvent({ name: "storageRead", payload: { key: command.key, value } }),
-        );
-      } else {
-        // Stored as JSON, as a real store would: no shared objects.
-        kept.set(command.key, JSON.parse(JSON.stringify(command.data)));
-        queueMicrotask(() =>
-          world.plugin.onEvent({ name: "storageWrite", payload: command.data }),
-        );
-      }
-    };
-  }
-  const createPlugin = new Function(
-    "fetch", "setTimeout", "clearTimeout",
-    source + "; return createPlugin;",
-  )(fakeFetch, fastTimeout, clearTimeout);
-  world.plugin = createPlugin(host);
-  world.plugin.onLoad(settings);
-  await pause(5);
-
-  world.call = async (endpoint, { method = "GET", body = null, query = {}, headers = {} } = {}) => {
-    const answer = await world.plugin.__httpRequestHandler({
-      requestId: "r-" + endpoint, endpoint, method, headers, body, query,
-    });
-    assert.equal(answer.requestId, "r-" + endpoint, "the answer carries the request id");
-    return answer;
-  };
-  world.json = async (endpoint, options) => {
-    const answer = await world.call(endpoint, options);
-    return { status: answer.status, body: JSON.parse(answer.body) };
-  };
-  world.state = async () => (await world.json("state")).body;
-  world.skin = async () => (await world.json("skin")).body;
-  world.machine = (state, substate = "idle") =>
-    world.plugin.onEvent({
-      name: "stateUpdate",
-      payload: { timestamp: new Date().toISOString(), state: { state, substate }, flow: 0 },
-    });
-  // An espresso from start to stored record, as Decaid reports it.
-  world.pull = async (shotOptions) => {
-    world.machine("idle");
-    world.machine("espresso", "preparingForShot");
-    world.machine("espresso", "pouring");
-    const shot = makeShot(shotOptions);
-    shots.set(shot.id, shot);
-    world.latest = shot;
-    world.machine("idle");
-    world.plugin.onEvent({ name: "shotStored", payload: { id: shot.id } });
-    await pause(10);
-    return shot;
-  };
-  world.verdict = async (shotOptions) => {
-    await world.pull(shotOptions);
-    return (await world.state()).last;
-  };
-  return world;
-}
-
-const rule = (time, flow) => ({
-  time: { on: true, min: 18, max: 40, idealMin: 25, idealMax: 32, ...time },
-  flow: { on: false, min: 1, max: 3.5, idealMin: 1.5, idealMax: 2.5, ...flow },
-});
-
-const stripOf = (answer) => answer.surfaces.find((surface) => surface.kind === "shot-strip");
-const ownCells = (answer) => stripOf(answer).cells.filter((cell) => !cell.cell);
+import {
+  SPEED, load, makeShot, manifest, ownCells, pause, rule, stripOf,
+} from "./fake-decaid.mjs";
 
 // --- The manifest ------------------------------------------------------------
 
@@ -206,7 +21,7 @@ const ownCells = (answer) => stripOf(answer).cells.filter((cell) => !cell.cell);
   const endpoints = manifest.api.map((entry) => entry.id + ":" + entry.type);
   assert.deepEqual(
     endpoints,
-    ["skin:http", "ui:http", "state:http", "rules:http", "check:http", "changed:websocket"],
+    ["skin:http", "ui:http", "state:http", "rules:http", "check:http", "grind:http", "changed:websocket"],
     "declared endpoints",
   );
   for (const [key, setting] of Object.entries(manifest.settings)) {
@@ -781,6 +596,8 @@ const ownCells = (answer) => stripOf(answer).cells.filter((cell) => !cell.cell);
     "card", "headline", "lines", "advice", "tab-profile", "tab-default", "save", "remove", "close", "note",
     "time-on", "time-min", "time-max", "time-idealMin", "time-idealMax",
     "flow-on", "flow-min", "flow-max", "flow-idealMin", "flow-idealMax",
+    "grind", "grind-now", "grind-why", "grind-apply", "grind-undo", "grind-resume", "grind-use",
+    "mode-off", "mode-ask", "mode-auto",
   ]) {
     assert.ok(page.body.includes('id="' + id + '"'), "page has #" + id);
   }
@@ -830,3 +647,4 @@ const ownCells = (answer) => stripOf(answer).cells.filter((cell) => !cell.cell);
 }
 
 console.log("shot-check tests: OK");
+await import("./test-grind.mjs");

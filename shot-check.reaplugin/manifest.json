@@ -2,8 +2,8 @@
   "id": "shot-check.reaplugin",
   "author": "jabclaw1-gif",
   "name": "Shot check",
-  "description": "Checks every espresso against limits you set per profile, by shot time and by the flow at the end of the shot. Shows PASS or FAIL on the Streamline dashboard and says whether to grind finer or coarser.",
-  "version": "0.1.0",
+  "description": "Checks every espresso against limits you set per profile, by shot time and by the flow at the end of the shot. Shows PASS or FAIL on the Streamline dashboard, says whether to grind finer or coarser, and can set a connected grinder to match.",
+  "version": "0.2.0",
   "apiVersion": 1,
   "permissions": [
     "log",
@@ -51,6 +51,36 @@
       "label": "Save the result with the shot",
       "description": "Writes the result into the shot's record, so it stays with the shot in the history and in exports.",
       "default": true
+    },
+    "GrindStep": {
+      "type": "number",
+      "label": "Grind change per step",
+      "description": "How far one change moves the grinder, in numbers on its dial (0.05 to 10). Never less than the grinder's own step.",
+      "default": 0.2
+    },
+    "GrindAgree": {
+      "type": "number",
+      "label": "Automatic: shots in a row that must agree",
+      "description": "How many shots with the same grind, beans and profile must give the same advice before the grinder is changed by itself (1 to 5).",
+      "default": 2
+    },
+    "GrindReach": {
+      "type": "number",
+      "label": "Automatic: furthest from the number you set",
+      "description": "How far automatic changes may go from the number a person last chose, in numbers on the dial (0 to 20). Further than that, it asks first.",
+      "default": 1
+    },
+    "CountAllStops": {
+      "type": "boolean",
+      "label": "Automatic: count every shot",
+      "description": "Off: only shots stopped by weight or volume count towards an automatic change. On: shots stopped by hand or by the profile count too.",
+      "default": false
+    },
+    "HigherIsCoarser": {
+      "type": "boolean",
+      "label": "Higher numbers are coarser",
+      "description": "Switch off if a higher number on your grinder's dial is a finer grind.",
+      "default": true
     }
   },
   "api": [
@@ -59,6 +89,7 @@
     { "id": "state", "type": "http", "data": {} },
     { "id": "rules", "type": "http", "data": {} },
     { "id": "check", "type": "http", "data": {} },
+    { "id": "grind", "type": "http", "data": {} },
     {
       "id": "changed",
       "type": "websocket",
