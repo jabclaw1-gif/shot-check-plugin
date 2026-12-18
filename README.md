@@ -14,9 +14,10 @@ After each shot it answers two questions:
 Limits can be different for each profile. Out of the box it only gives advice:
 [changing the grinder](#changing-the-grinder) is switched on per profile.
 
-> **Early version (0.2.0).** Tested in Decaid with a simulated machine and
-> simulated grinders, not yet on a real machine or a real grinder. See
-> [Verified](#verified).
+> **Early version (0.2.1).** Developed against a simulated machine and
+> simulated grinders. On a real machine with a real grinder, checking shots and
+> **Tap to apply** are reported to work; **Automatic** has not been confirmed
+> there yet. See [Verified](#verified).
 
 ## What staff see
 
@@ -231,11 +232,16 @@ node scripts/test-with-motor.mjs
   the tile.
 - **With the grind motor's own plugin and control code** turning a simulated
   grinder: `scripts/test-with-motor.mjs`.
-- **Not yet verified:** on a real machine or a real grinder, whether the
-  defaults (a step of 0.2, higher is coarser) suit the ZD-19, and on the Decaid
-  and Streamline versions installed on the cafe's tablets. The long-press menu entries were
-  checked against the skin's parser and by opening their pages directly, not
-  by long-pressing in the skin.
+- **On a real machine with the ZD-19 grind motor** (0.2.0, as reported by its
+  owner): shots were judged and shown, and **Tap to apply** set the grinder.
+  **Automatic** did not. Decaid stores a shot it stopped while the machine is
+  still ending it, and 0.2.0 took that for a shot still being pulled, so it
+  held the change back with "Wait until the shot has finished". 0.2.1 fixes
+  that, and the tests now report a shot in the order a real machine does.
+- **Not yet verified:** automatic changes on a real machine with 0.2.1, and
+  whether the defaults (a step of 0.2, higher is coarser) suit the ZD-19. The
+  long-press menu entries were checked against the skin's parser and by
+  opening their pages directly, not by long-pressing in the skin.
 
 ## Repository layout
 

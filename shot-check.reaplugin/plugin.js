@@ -11,7 +11,7 @@
 
 function createPlugin(host) {
   const ID = "shot-check.reaplugin";
-  const VERSION = "0.2.0";
+  const VERSION = "0.2.1";
   const API = "http://localhost:8080/api/v1";
   const RULES_KEY = "rules";
   const LAST_KEY = "last";
@@ -452,6 +452,11 @@ function createPlugin(host) {
   let last = null;
   let currentProfile = "";
   let machineState = "";
+  // Whether an espresso is being pulled. Not the same as the machine reporting
+  // "espresso": it goes on doing so for some seconds while it ends a shot, and
+  // Decaid has stored the shot by then. The stored shot ends the pull too.
+  let pulling = false;
+  let pullsSeen = 0; // espressos seen starting: tells one pull from the next
   let lastEspressoAt = 0;
   let espressoStartedAt = 0;
   let lastJudgedId = null;
@@ -536,6 +541,7 @@ function createPlugin(host) {
   async function judgeLiveShot(shotId) {
     if (!shotId || shotId === lastJudgedId) return;
     lastJudgedId = shotId;
+    const announcedDuring = pullsSeen;
     try {
       if (!rulesLoaded) await loadRules();
       const shot = await getJson("/shots/" + encodeURIComponent(shotId));
@@ -543,6 +549,9 @@ function createPlugin(host) {
         log("shot " + shotId + " was not recorded by the espresso just pulled; left alone");
         return;
       }
+      // The record ends the pull it was announced in. If the next espresso
+      // started while it was being read, that one is still being pulled.
+      if (pullsSeen === announcedDuring) pulling = false;
       if (fallbackTimer) {
         clearTimeout(fallbackTimer);
         fallbackTimer = null;
@@ -586,7 +595,9 @@ function createPlugin(host) {
     }
     const before = machineState;
     machineState = state;
+    pulling = state === "espresso";
     if (state === "espresso") {
+      pullsSeen += 1;
       lastEspressoAt = Date.now();
       espressoStartedAt = lastEspressoAt;
       if (fallbackTimer) {
@@ -923,7 +934,7 @@ function createPlugin(host) {
   // undo is asked for by a person just now, whatever the recipe or the mode.
   function objectionTo(change) {
     if (unloaded) return "Shot check was switched off.";
-    if (machineState === "espresso") return "Wait until the shot has finished.";
+    if (pulling) return "Wait until the shot has finished.";
     if (grind.paused) return "Grind changes are paused.";
     if (change.by === "undo") return null;
     const mode = modeOf(change.profile);

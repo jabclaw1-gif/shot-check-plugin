@@ -68,6 +68,9 @@ export function makeShot(options = {}) {
   };
 }
 
+// The stop reasons of a shot that Decaid itself ended.
+const DECAID_STOPS = ["targetWeight", "targetVolume"];
+
 const reply = (status, body) => ({
   ok: status >= 200 && status < 300,
   status,
@@ -242,6 +245,11 @@ export async function load(settings, options = {}) {
     });
   // An espresso from start to stored record, as Decaid reports it. The shot
   // carries the workflow it was pulled with, unless told otherwise.
+  //
+  // The order matters. A shot Decaid stops at its weight or volume is stored
+  // within a second or so, while a real machine goes on reporting "espresso"
+  // for some seconds as it ends the shot. A shot that ends any other way is
+  // stored after the machine has said it is done.
   world.pull = async (shotOptions = {}) => {
     world.machine("idle");
     world.machine("espresso", "preparingForShot");
@@ -249,9 +257,14 @@ export async function load(settings, options = {}) {
     const shot = makeShot({ context: { ...world.context }, ...shotOptions });
     shots.set(shot.id, shot);
     world.latest = shot;
-    world.machine("idle");
+    const storedWhileEnding = DECAID_STOPS.includes(shot.stopReason);
+    if (!storedWhileEnding) world.machine("idle");
     world.plugin.onEvent({ name: "shotStored", payload: { id: shot.id } });
     await pause(10);
+    if (storedWhileEnding) {
+      world.machine("espresso", "pouringDone");
+      world.machine("idle");
+    }
     return shot;
   };
   world.verdict = async (shotOptions) => {

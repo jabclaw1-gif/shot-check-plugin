@@ -3,7 +3,7 @@
   "author": "jabclaw1-gif",
   "name": "Shot check",
   "description": "Checks every espresso against limits you set per profile, by shot time and by the flow at the end of the shot. Shows PASS or FAIL on the Streamline dashboard, says whether to grind finer or coarser, and can set a connected grinder to match.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "apiVersion": 1,
   "permissions": [
     "log",

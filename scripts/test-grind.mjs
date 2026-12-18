@@ -171,6 +171,44 @@ const commands = (t) => t.grinder.commands;
   assert.equal((await t.cell()).text, "Finer 1 of 2", "one of two again");
 }
 
+// A real machine goes on reporting "espresso" for some seconds while it ends a
+// shot, and Decaid has stored the shot by then. That is not a shot being pulled.
+{
+  const storedWhileEnding = async (t) => {
+    t.machine("idle");
+    t.machine("espresso", "preparingForShot");
+    t.machine("espresso", "pouring");
+    const shot = makeShot({ ...FAST, context: { ...t.context } });
+    t.shots.set(shot.id, shot);
+    t.plugin.onEvent({ name: "shotStored", payload: { id: shot.id } });
+    await pause(40);
+  };
+
+  const t = await ready("auto", { settings: { GrindAgree: 1 } });
+  await storedWhileEnding(t);
+  assert.deepEqual(commands(t), ["17.8"], "sent while the machine still ends the shot");
+  assert.equal((await t.grind()).note.kind, "done", "and shown as done");
+  t.machine("espresso", "pouringDone");
+  t.machine("idle");
+  assert.equal((await t.cell()).text, "18 → 17.8", "the machine going idle afterwards changes nothing");
+
+  const asked = await ready("ask");
+  await storedWhileEnding(asked);
+  asked.machine("espresso", "pouringDone");
+  assert.equal((await asked.cell()).label, "Tap to set", "the offer is there before the machine is idle");
+  assert.equal((await asked.post({ apply: 17.8 })).status, 200, "and a tap sets it then too");
+  await pause(30);
+  assert.deepEqual(commands(asked), ["17.8"], "sent");
+
+  // The next espresso is a shot being pulled again.
+  const next = await ready("ask");
+  await storedWhileEnding(next);
+  next.machine("espresso", "pouringDone");
+  next.machine("idle");
+  next.machine("espresso", "preparingForShot");
+  assert.equal((await next.post({ apply: 17.8 })).status, 409, "not during the next shot");
+}
+
 // What does not count, and what starts the count again.
 {
   const t = await ready("auto");
@@ -432,7 +470,8 @@ for (const [what, when, act] of [
   ["switched to tap to apply", "GET /workflow", (t) => t.post({ mode: "ask", profile: PROFILE })],
   ["the beans changed", "GET /workflow", (t) => t.late({ coffeeName: "Kenya" })],
   ["the profile changed", "GET /workflow", (t) => t.late({ title: "Filter" })],
-  ["the next shot started", "write", (t) => t.machine("espresso", "preparingForShot")],
+  // A machine is idle between two shots, however briefly.
+  ["the next shot started", "write", (t) => { t.machine("idle"); return t.machine("espresso", "preparingForShot"); }],
   ["the beans changed during the last step", "write", (t) => t.changeWorkflow({ coffeeName: "Kenya" })],
   ["unloaded", "write", (t) => t.plugin.onUnload()],
 ]) {
@@ -456,6 +495,28 @@ for (const [what, when, act] of [
   assert.deepEqual(commands(t), [], what + ": nothing is sent any more");
   if (what !== "unloaded") assert.equal((await t.grind()).sending, false, what + ": not left waiting");
   assert.equal(t.kept.get("grind").paused, null, what + ": not a fault");
+}
+
+// The next shot starts while the last one's record is still being read. That
+// record ends the last pull, not the one that has just begun.
+{
+  const t = await ready("auto", { settings: eager });
+  t.machine("idle");
+  t.machine("espresso", "pouring");
+  const shot = makeShot({ ...FAST, context: { ...t.context } });
+  t.shots.set(shot.id, shot);
+  let started = false;
+  t.onRequest = (line) => {
+    if (started || !line.includes("/shots/" + shot.id)) return undefined;
+    started = true;
+    t.machine("idle");
+    return t.machine("espresso", "preparingForShot");
+  };
+  t.plugin.onEvent({ name: "shotStored", payload: { id: shot.id } });
+  await pause(40);
+  assert.ok(started, "the next shot did start in between");
+  assert.deepEqual(commands(t), [], "nothing is sent during the next shot");
+  assert.match((await t.grind()).note.text, /until the shot has finished/i, "and the page says why");
 }
 
 // The reach is kept when a change fails halfway or is refused.
