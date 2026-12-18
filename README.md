@@ -14,10 +14,11 @@ After each shot it answers two questions:
 Limits can be different for each profile. Out of the box it only gives advice:
 [changing the grinder](#changing-the-grinder) is switched on per profile.
 
-> **Early version (0.2.1).** Developed against a simulated machine and
+> **Early version (0.3.0).** Developed against a simulated machine and
 > simulated grinders. On a real machine with a real grinder, checking shots and
 > **Tap to apply** are reported to work; **Automatic** has not been confirmed
-> there yet. See [Verified](#verified).
+> there yet, and [sized changes](#how-far-a-change-goes), new in this version,
+> have not run on a real grinder at all. See [Verified](#verified).
 
 ## What staff see
 
@@ -106,8 +107,9 @@ or the
    **Follow Grinder**. The Grind tile, and the number remembered for the
    profile, then follow each change. Without it nothing more is sent after the
    first change, because the shots are recorded with the wrong number.
-3. Check the two settings that depend on the grinder: **Higher numbers are
-   coarser** and **Grind change per step**.
+3. Check the settings that depend on the grinder: **Higher numbers are
+   coarser**, and the starting guess under
+   [How far a change goes](#how-far-a-change-goes).
 4. Open the Shot check page and choose for the profile in use:
 
 | Choice | What happens |
@@ -128,8 +130,9 @@ suggestions have been right for a while.
   grind. A machine that stops at the weight by itself, such as the Bengle, is
   recorded as ending its own shots; switch on **Automatic: count every shot**
   for it.
-- The new number is at most 1 from the number a person last chose. Further than
-  that, it offers the change for a tap instead.
+- The new number is at most 1 from the number a person last chose. A sized
+  change that would go further goes as far as that by itself, and from there
+  it offers the change for a tap instead.
 
 The numbers 2 and 1 are settings. After every change the count starts again.
 
@@ -152,6 +155,44 @@ saved with the shot that led to it.
 > shot ends, so a dose ground at that moment is partly the old grind and partly
 > the new one. Wait until the row says **Grind set**.
 
+### How far a change goes
+
+Unless **Size each grind change from your shots** is switched off, a change is
+not a fixed step. Its size comes from the shots Decaid has stored for the
+profile:
+
+- **The time to aim for** is the middle of the ideal range for the shot time,
+  or the middle of Passes if there is no ideal range.
+- **What a number on the dial is worth** starts as a guess: 2.4 s of shot time
+  for one whole number, which was measured on a WPM ZD-19SG+. Set it for
+  another grinder. It is then corrected from pairs of shots of the same beans,
+  pulled within half a day of each other at different numbers, and stays
+  between a third of the guess and three times the guess.
+- **Where the right number is** comes from up to 8 shots of the same beans and
+  profile from the last 3 days. Each shot says its own number, moved by how far
+  its time was off, and the newest counts most. Shots pulled at one number vary
+  by a couple of seconds, so a single shot does not decide alone.
+- **No change is larger than 1.5** on the dial (a setting), measured from where
+  the grinder is, and none passes the lowest or highest number the grinder
+  allows. A change is never less than one step of the grinder.
+
+A stored shot counts only if Shot check judged it and saved its result (so
+**Save the result with the shot** must be on), it was stopped at the target
+weight or volume (or **Automatic: count every shot** is on), its grind is a
+number on this grinder's dial, and its time is between half and twice the time
+aimed for.
+
+A change is one step, as set in **Grind change per step**, when sizing is
+switched off, when results are not saved with the shots, when only the ending
+flow asks for the change, when the shot just pulled was not stopped at the
+target weight or volume, or when Decaid does not list its shots in time.
+
+What to expect: sizing reaches the right number in a few shots where single
+steps take many. It does not make shots more alike. If shots at one number
+vary by 2 s either way and the ideal range is 4 s wide, about one shot in
+three falls outside the range at the best possible number, and each of those
+nudges the grinder a little.
+
 ## Plugin settings
 
 In Decaid: **Settings → Plugins → Shot check**.
@@ -164,7 +205,10 @@ In Decaid: **Settings → Plugins → Shot check**.
 | Ending flow: seconds averaged | 3 | 0.5 to 10 |
 | Ignore shots shorter than | 5 s | 0 to 30 |
 | Save the result with the shot | on | Writes the result, and any grind change, into the shot's record |
-| Grind change per step | 0.2 | How far one change moves the dial, 0.05 to 10. Never less than the grinder's own step |
+| Grind change per step | 0.2 | How far one change moves the dial when changes are not sized, 0.05 to 10. Never less than the grinder's own step |
+| Size each grind change from your shots | on | See [How far a change goes](#how-far-a-change-goes). Off: every change is one step |
+| Sized changes: starting guess (seconds per number) | 2.4 | Seconds of shot time that one whole number on the dial is worth, 0.1 to 60. Corrected from your shots |
+| Sized changes: largest single change | 1.5 | In numbers on the dial, 0.05 to 20. Never less than the grinder's own step |
 | Automatic: shots in a row that must agree | 2 | 1 to 5 |
 | Automatic: furthest from the number you set | 1 | 0 to 20 |
 | Automatic: count every shot | off | On: shots stopped by hand or by the profile count too |
@@ -238,10 +282,19 @@ node scripts/test-with-motor.mjs
   still ending it, and 0.2.0 took that for a shot still being pulled, so it
   held the change back with "Wait until the shot has finished". 0.2.1 fixes
   that, and the tests now report a shot in the order a real machine does.
-- **Not yet verified:** automatic changes on a real machine with 0.2.1, and
-  whether the defaults (a step of 0.2, higher is coarser) suit the ZD-19. The
-  long-press menu entries were checked against the skin's parser and by
-  opening their pages directly, not by long-pressing in the skin.
+- **Sized changes (0.3.0):** in the offline tests only, against a fake Decaid
+  with made-up shots, and with the motor's own control code turning a
+  simulated grinder by 1.5 in one go. The rule was chosen by simulation on
+  figures from 20 shots of one coffee on one day on a WPM ZD-19SG+: about
+  2.4 s of shot time for one number on the dial, a higher number being
+  coarser, and shots at one number varying by about 2 s either way. How
+  Decaid lists its stored shots was read from the source of Decaid 0.9.5, whose
+  own Visualizer plugin reads the same list.
+- **Not yet verified:** automatic changes on a real machine with 0.2.1 or
+  later; sized changes in Decaid itself and on a real grinder, including how
+  long the motor takes for a change of 1.5. The long-press menu entries were
+  checked against the skin's parser and by opening their pages directly, not
+  by long-pressing in the skin.
 
 ## Repository layout
 

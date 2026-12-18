@@ -1,7 +1,8 @@
 // Shot check: a Decaid plugin that judges every espresso against limits set
 // per profile, by shot time and by the flow at the end of the shot, and says
 // whether the grind should change. For the profiles where someone switched it
-// on, it also sets a connected grinder to match.
+// on, it also sets a connected grinder to match, by an amount worked out from
+// the shots Decaid has stored.
 //
 // It reads the shot Decaid has stored, decides, and offers the result to the
 // Streamline skin through that skin's plugin-surfaces protocol (the `skin`
@@ -11,7 +12,7 @@
 
 function createPlugin(host) {
   const ID = "shot-check.reaplugin";
-  const VERSION = "0.2.1";
+  const VERSION = "0.3.0";
   const API = "http://localhost:8080/api/v1";
   const RULES_KEY = "rules";
   const LAST_KEY = "last";
@@ -39,6 +40,9 @@ function createPlugin(host) {
     minShot: 5,
     saveToShot: true,
     grindStep: 0.2,
+    grindSizing: true,
+    grindSecondsPerNumber: 2.4,
+    grindMaxChange: 1.5,
     grindAgree: 2,
     grindReach: 1,
     countAllStops: false,
@@ -65,6 +69,9 @@ function createPlugin(host) {
     settings.endWindow = clampNumber(given.EndWindowSeconds, 3, 0.5, 10);
     settings.minShot = clampNumber(given.MinShotSeconds, 5, 0, 30);
     settings.grindStep = clampNumber(given.GrindStep, 0.2, 0.05, 10);
+    settings.grindSizing = given.GrindSizing !== false;
+    settings.grindSecondsPerNumber = clampNumber(given.GrindSecondsPerNumber, 2.4, 0.1, 60);
+    settings.grindMaxChange = clampNumber(given.GrindMaxChange, 1.5, 0.05, 20);
     settings.grindAgree = Math.round(clampNumber(given.GrindAgree, 2, 1, 5));
     settings.grindReach = clampNumber(given.GrindReach, 1, 0, 20);
     settings.countAllStops = given.CountAllStops === true;
@@ -631,6 +638,10 @@ function createPlugin(host) {
   // The stops that make a shot's time mean something: the app ended it at the
   // planned weight or volume.
   const PLANNED_STOPS = ["targetWeight", "targetVolume"];
+  // Whether a shot that stopped this way counts, for Automatic and for sizing.
+  function stopCounts(stopReason) {
+    return settings.countAllStops || PLANNED_STOPS.indexOf(stopReason) >= 0;
+  }
   const DEFAULT_GRINDER_STEP = 0.1;
   const ARRIVAL_POLL_MS = 500;
   const ARRIVAL_LIMIT_MS = 60000;
@@ -809,6 +820,203 @@ function createPlugin(host) {
     return round2((Math.round(setting / grinderStep) + (up ? steps : -steps)) * grinderStep);
   }
 
+  // --- Sizing a change from the stored shots -----------------------------------
+
+  // How far a change goes is worked out from the shots Decaid has stored for
+  // the profile: how much one number on the dial changes the shot time, and
+  // where recent shots of the same beans put the number that gives the wanted
+  // time. Shots at one number vary by a couple of seconds, so the newest shot
+  // counts most but does not decide alone.
+  const HISTORY_SHOTS = 60;            // stored shots read, the newest first
+  const NEARBY_SHOTS = 8;              // recent shots that say where the right number is
+  const NEARBY_FADE = 0.75;            // each older one counts this much less
+  const NEARBY_MS = 72 * 3600 * 1000;  // beans age: older shots say nothing about today
+  const SESSION_MS = 12 * 3600 * 1000; // shots this close together show what a change did
+  const GUESS_WEIGHT = 4;              // the starting guess counts like changes whose squares add up to this
+  const GUESS_SPAN = 3;                // what is learned stays within the guess divided or multiplied by this
+
+  // What the last sized change of each profile went by, for the page.
+  let sizingLearned = {};
+
+  // The size comes from the times this plugin keeps with the shots.
+  function sizingOn() {
+    return settings.grindSizing && settings.saveToShot;
+  }
+
+  // The shot time to aim for: the middle of the ideal range, or of the limits
+  // when there is no ideal range. Null if the shot time is not checked.
+  function wantedSeconds(verdict) {
+    const limits = verdict.time && verdict.time.limits;
+    if (!limits) return null;
+    return isNumber(limits.idealMin) && isNumber(limits.idealMax)
+      ? (limits.idealMin + limits.idealMax) / 2
+      : (limits.min + limits.max) / 2;
+  }
+
+  // Whether a time is one the grind can explain. Far outside, something else
+  // went wrong with the shot.
+  function explainable(seconds, wanted) {
+    return seconds >= wanted / 2 && seconds <= wanted * 2;
+  }
+
+  // What one stored shot teaches: the number it was ground at and how long it
+  // ran. Null if it teaches nothing here: a stop that does not count, no plain
+  // number on this grinder's dial, or no time measured by this plugin.
+  function lessonOf(record, grinder, wanted) {
+    const recipe = recipeOf(record && record.workflow);
+    const extras = record && record.annotations && record.annotations.extras;
+    const seconds = extras && extras.shotCheck && extras.shotCheck.seconds;
+    const at = parseTime(record && record.timestamp);
+    const counts = stopCounts(record && record.stopReason);
+    if (!counts || recipe.grind === null || !isNumber(seconds) || !isFinite(at)) return null;
+    if (recipe.grind < grinder.min || recipe.grind > grinder.max) return null;
+    if (seconds < settings.minShot || !explainable(seconds, wanted)) return null;
+    return { profile: recipe.profile, beans: recipe.beans, grind: recipe.grind, seconds: seconds, at: at };
+  }
+
+  // Seconds of shot time per number on the dial. Learned from shots of the same
+  // beans pulled close together at different numbers, not from the history as
+  // a whole: beans age, and following them with the grinder would look as if
+  // the number made no difference. The starting guess holds until the shots
+  // outweigh it, and what is learned never strays far from it. `lessons` is
+  // oldest first.
+  function secondsPerNumber(lessons) {
+    const direction = settings.higherIsCoarser ? 1 : -1;
+    const guess = settings.grindSecondsPerNumber;
+    let lastOf = {};
+    let spread = 0;
+    let effect = 0;
+    let changes = 0;
+    for (const lesson of lessons) {
+      const before = entryOf(lastOf, lesson.beans);
+      lastOf = Object.assign({}, lastOf, { [lesson.beans]: lesson });
+      if (!before || lesson.grind === before.grind) continue;
+      if (Math.abs(lesson.at - before.at) > SESSION_MS) continue;
+      const coarser = direction * (lesson.grind - before.grind);
+      spread += coarser * coarser;
+      effect += coarser * (before.seconds - lesson.seconds); // coarser runs quicker
+      changes += 1;
+    }
+    const learned = (effect + GUESS_WEIGHT * guess) / (spread + GUESS_WEIGHT);
+    return {
+      value: Math.min(guess * GUESS_SPAN, Math.max(guess / GUESS_SPAN, learned)),
+      changes: changes
+    };
+  }
+
+  // Where the shots of these beans put the number that gives the wanted time:
+  // each says its own number, moved by how far its time was off, and the newest
+  // counts most. A shot further off than one change reaches says only "that
+  // way, as far as a change goes": the newest counts as that, and an older one
+  // is left out, because that change was made then. `lessons` is oldest first
+  // and ends with the shot just pulled.
+  function wantedNumber(lessons, perNumber, wanted) {
+    const direction = settings.higherIsCoarser ? 1 : -1;
+    const reach = settings.grindMaxChange * perNumber;
+    const newest = lessons[lessons.length - 1];
+    let sum = 0;
+    let weight = 0;
+    let share = 1;
+    for (let index = lessons.length - 1; index >= 0 && lessons.length - index <= NEARBY_SHOTS; index--) {
+      const lesson = lessons[index];
+      if (newest.at - lesson.at > NEARBY_MS) break;
+      const off = lesson.seconds - wanted;
+      if (lesson !== newest && Math.abs(off) > reach) continue;
+      const counted = Math.max(-reach, Math.min(reach, off));
+      sum += share * (lesson.grind + direction * counted / perNumber);
+      weight += share;
+      share *= NEARBY_FADE;
+    }
+    return sum / weight;
+  }
+
+  // The grinder's own step nearest to `target`, no further than the largest
+  // change from where the grinder is, and on the dial. It is always at least
+  // one step the way the advice points, also when the largest change is less
+  // than a step. Where the dial ends, that one step is past it, and is then
+  // refused as before.
+  function landOn(target, now, advice) {
+    const way = (advice === "coarser") === settings.higherIsCoarser ? 1 : -1;
+    const here = Math.round(now.setting / now.step);
+    const lowest = Math.ceil(Math.max(now.min, now.setting - settings.grindMaxChange) / now.step - 0.001);
+    const highest = Math.floor(Math.min(now.max, now.setting + settings.grindMaxChange) / now.step + 0.001);
+    const there = Math.min(highest, Math.max(lowest, Math.round(target / now.step)));
+    return round2(((there - here) * way > 0 ? there : here + way) * now.step);
+  }
+
+  // Oldest first. Decaid lists the newest first; shots it gives in another
+  // order, or with the same time, end up right anyway.
+  function inOrderOfTime(lessons) {
+    return lessons
+      .map(function (lesson, index) { return { lesson: lesson, index: index }; })
+      .sort(function (a, b) { return a.lesson.at - b.lesson.at || b.index - a.index; })
+      .map(function (entry) { return entry.lesson; });
+  }
+
+  // The number this shot's advice leads to, sized from the stored shots. Null
+  // when there is nothing to size by; the change is then one step.
+  async function sizedNumber(verdict, shot, recipe, now) {
+    if (!sizingOn()) return null;
+    const wanted = wantedSeconds(verdict);
+    // Advice that only the ending flow gives has no size.
+    if (wanted === null || opinion("time", verdict.time.where) !== verdict.advice) return null;
+    // A shot stopped by hand or by the profile can still be offered for a tap,
+    // but its time says too little to size by.
+    if (!stopCounts(shot.stopReason)) return null;
+    const current = {
+      beans: recipe.beans, grind: recipe.grind, seconds: verdict.seconds, at: parseTime(shot.timestamp)
+    };
+    if (!isFinite(current.at)) throw new Error("the shot has no start time");
+    const title = shot.workflow.profile.title;
+    const page = await withLimit(
+      getJson("/shots?limit=" + HISTORY_SHOTS + "&profileTitle=" + encodeURIComponent(title)),
+      ANSWER_LIMIT_MS,
+      "Decaid did not answer in time"
+    );
+    // A page of shots, or on an older Decaid the shots themselves.
+    const stored = Array.isArray(page) ? page : (page && Array.isArray(page.items) ? page.items : []);
+    const earlier = inOrderOfTime(stored
+      .filter(function (record) { return record && record.id !== shot.id; })
+      .map(function (record) { return lessonOf(record, now, wanted); })
+      .filter(function (lesson) {
+        return lesson && lesson.profile === recipe.profile && lesson.at <= current.at;
+      }));
+    const learned = secondsPerNumber(
+      explainable(current.seconds, wanted) ? earlier.concat([current]) : earlier
+    );
+    const sameBeans = earlier.filter(function (lesson) { return lesson.beans === recipe.beans; });
+    const target = wantedNumber(sameBeans.concat([current]), learned.value, wanted);
+    sizingLearned = Object.assign({}, sizingLearned, {
+      [recipe.profile]: { perNumber: round2(learned.value), changes: learned.changes }
+    });
+    return landOn(target, now, verdict.advice);
+  }
+
+  // Never throws: a size that cannot be worked out is no reason to hold the
+  // change back, only to make it the small one.
+  async function sizedOrNull(verdict, shot, recipe, now) {
+    try {
+      return await sizedNumber(verdict, shot, recipe, now);
+    } catch (error) {
+      log("the stored shots could not size this change, so it is one step: " + error.message);
+      return null;
+    }
+  }
+
+  // As much of a change as stays within reach of the number a person chose, on
+  // the grinder's own steps. Null if no part of it does: the reach leaves no
+  // move that way, or the change ends outside the reach before it gets there.
+  function withinReach(to, anchor, now) {
+    const here = Math.round(now.setting / now.step);
+    const aimed = Math.round(to / now.step);
+    const lowest = Math.ceil((anchor - settings.grindReach) / now.step - 0.001);
+    const highest = Math.floor((anchor + settings.grindReach) / now.step + 0.001);
+    if (lowest > highest) return null;
+    const there = Math.min(highest, Math.max(lowest, aimed));
+    const onTheWay = aimed > here ? there > here && there <= aimed : there < here && there >= aimed;
+    return onTheWay ? round2(there * now.step) : null;
+  }
+
   // Whether the grinder is where a change of this plugin left it, or somewhere
   // along that change if it did not get there.
   function isOnTrail(trail, now) {
@@ -869,7 +1077,7 @@ function createPlugin(host) {
   async function planGrind(mode, verdict, shot) {
     const advice = verdict.advice;
     const recipe = recipeOf(shot.workflow);
-    const planned = settings.countAllStops || PLANNED_STOPS.indexOf(shot.stopReason) >= 0;
+    const planned = stopCounts(shot.stopReason);
     if (advice !== "finer" && advice !== "coarser") {
       if (planned && grind.streak) await keepGrind(function () { return { streak: null }; });
       return null;
@@ -899,7 +1107,8 @@ function createPlugin(host) {
       );
     }
     if (!sameRecipe(recipeOf(await getJson("/workflow")), recipe)) throw new Error(RECIPE_CHANGED);
-    const to = stepFrom(now.setting, advice, now.step);
+    const sized = await sizedOrNull(verdict, shot, recipe, now);
+    const to = sized === null ? stepFrom(now.setting, advice, now.step) : sized;
     if (to < now.min) throw new Error("That would pass the lowest number the grinder allows (" + now.min + ").");
     if (to > now.max) throw new Error("That would pass the highest number the grinder allows (" + now.max + ").");
 
@@ -911,6 +1120,12 @@ function createPlugin(host) {
     const inReach = Math.abs(to - anchor) <= settings.grindReach + 0.001;
     if (mode === "auto" && inReach) {
       await changeGrind(change);
+      return null;
+    }
+    // A sized change that would pass the reach goes as far as the reach allows.
+    const part = mode === "auto" && sized !== null ? withinReach(to, anchor, now) : null;
+    if (part !== null) {
+      await changeGrind(Object.assign({}, change, { to: part }));
       return null;
     }
     return {
@@ -1268,6 +1483,13 @@ function createPlugin(host) {
       sending: sending,
       agree: settings.grindAgree,
       reach: settings.grindReach,
+      // What sized changes go by, or null when every change is one step.
+      sizing: sizingOn()
+        ? Object.assign(
+          { most: settings.grindMaxChange },
+          entryOf(sizingLearned, profile) || { perNumber: settings.grindSecondsPerNumber, changes: 0 }
+        )
+        : null,
       note: grindNote
         ? { kind: grindNote.kind, from: grindNote.from, to: grindNote.to, text: grindNote.text }
         : null,
@@ -1575,6 +1797,11 @@ function createPlugin(host) {
       "ask:'After a shot, the dashboard shows the new number. Tap it to set the grinder.'};" +
       "function autoText(state){return 'After '+state.agree+(state.agree===1?' shot':' shots in a row')+" +
       "' with the same advice, the grinder is set by itself, at most '+state.reach+' from the number you last set.';}" +
+      "function sizeText(state){var sizing=state.sizing;if(!sizing||state.mode==='off')return '';" +
+      "return ' Each change is sized from your stored shots, at most '+sizing.most+' at a time. '+" +
+      "(sizing.changes?'So far, one number on the dial has been worth about '+sizing.perNumber+' s of shot time.'" +
+      ":'It starts from a guess of '+sizing.perNumber+' s of shot time for one number on the dial, " +
+      "and corrects that as you pull shots.');}" +
       "var grindBusy=false;var offered=null;" +
       "function showIf(id,on,text){$(id).hidden=!on;if(on&&text)$(id).textContent=text;}" +
       "function paintGrind(state){" +
@@ -1590,7 +1817,7 @@ function createPlugin(host) {
       "showIf('grind-resume',!!state.paused);showIf('grind-use',state.otherGrinder);" +
       "['off','ask','auto'].forEach(function(mode){" +
       "$('mode-'+mode).setAttribute('aria-pressed',state.mode===mode?'true':'false');});" +
-      "$('mode-hint').textContent=state.mode==='auto'?autoText(state):MODES[state.mode];" +
+      "$('mode-hint').textContent=(state.mode==='auto'?autoText(state):MODES[state.mode])+sizeText(state);" +
       "size();}" +
       // The last shot goes first: a page left open must not show one shot's
       // verdict next to what another one led to.

@@ -17,6 +17,10 @@ export const SPEED = 100;
 const fastTimeout = (fn, ms) => setTimeout(fn, ms / SPEED);
 export const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Every made shot starts at the same moment, written as Decaid writes it.
+const SHOT_START = Date.UTC(2026, 0, 5, 9, 0, 0);
+const stamp = (ms) => new Date(SHOT_START + ms).toISOString().replace("Z", "000");
+
 // One stored shot, sampled ten times a second: `prepare` seconds of the
 // machine getting ready, then preinfusion, then pouring. `flow` and
 // `weightFlow` are functions of the seconds since the pour began.
@@ -34,8 +38,6 @@ export function makeShot(options = {}) {
     createdAt = new Date().toISOString(),
     context = {},
   } = options;
-  const start = Date.UTC(2026, 0, 5, 9, 0, 0);
-  const stamp = (ms) => new Date(start + ms).toISOString().replace("Z", "000");
   const measurements = [];
   const total = Math.round((prepare + seconds) * 10);
   for (let i = 0; i <= total; i++) {
@@ -157,6 +159,7 @@ export async function load(settings, options = {}) {
     onRequest: null,
     onWrite: null,
     hung: [],
+    failing: [],
   };
   const fakeFetch = async (url, init = {}) => {
     const method = init.method || "GET";
@@ -166,9 +169,34 @@ export async function load(settings, options = {}) {
     if (world.onRequest) await world.onRequest(line);
     if (world.hung.includes(line)) return new Promise(() => {});
     if (path.startsWith("/grinder/")) return grinderReply(world, method, path, init);
+    if (world.failing.includes(line)) return reply(500, { error: "broken" });
     if (method === "PUT" && path.startsWith("/shots/")) {
-      world.puts.push({ id: decodeURIComponent(path.slice(7)), body: JSON.parse(init.body) });
+      const id = decodeURIComponent(path.slice(7));
+      const body = JSON.parse(init.body);
+      world.puts.push({ id, body });
+      // Kept with the shot, as Decaid does, so the list below shows it.
+      const shot = shots.get(id);
+      const extras = body.annotations && body.annotations.extras;
+      if (shot && extras) {
+        shots.set(id, {
+          ...shot,
+          annotations: { ...shot.annotations, extras: { ...(shot.annotations || {}).extras, ...extras } },
+        });
+      }
       return reply(200, {});
+    }
+    // The stored shots, newest first and without their curves, as Decaid lists
+    // them. `profileTitle` must match exactly; `world.ignoresTitle` is a Decaid
+    // that does not know that filter and lists every profile.
+    if (method === "GET" && path.startsWith("/shots?")) {
+      const query = new URLSearchParams(path.slice(7));
+      const limit = Math.min(100, Math.max(1, Number(query.get("limit")) || 20));
+      const title = world.ignoresTitle ? null : query.get("profileTitle");
+      const items = [...shots.values()].reverse()
+        .filter((shot) => title === null || shot.workflow.profile.title === title)
+        .slice(0, limit)
+        .map(({ measurements, ...rest }) => rest);
+      return reply(200, { items, total: items.length, limit, offset: 0 });
     }
     if (path === "/shots/latest") {
       if (!world.latest) return reply(404, { error: "none" });
@@ -266,6 +294,27 @@ export async function load(settings, options = {}) {
       world.machine("idle");
     }
     return shot;
+  };
+  // A shot from before, as the list of stored shots shows one that Shot check
+  // judged: the number it was ground at and how long it ran, `hoursAgo` before
+  // the shots pulled in a test. Call it oldest first.
+  world.remember = ({
+    grind, seconds, hoursAgo = 1, profile = world.workflowTitle, stopReason = "targetWeight",
+    context = {}, judged = true,
+  }) => {
+    const id = "old-" + (shots.size + 1);
+    shots.set(id, {
+      id,
+      timestamp: stamp(-hoursAgo * 3600 * 1000),
+      createdAt: new Date().toISOString(),
+      workflow: {
+        profile: { title: profile, steps: [] },
+        context: { ...world.context, grinderSetting: String(grind), ...context },
+      },
+      annotations: judged ? { extras: { shotCheck: { version: 1, result: "pass", seconds } } } : {},
+      stopReason,
+    });
+    return id;
   };
   world.verdict = async (shotOptions) => {
     await world.pull(shotOptions);

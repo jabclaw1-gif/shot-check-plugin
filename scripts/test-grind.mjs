@@ -12,8 +12,9 @@ const SLOW = { seconds: 36.3 }; // passes, slower than ideal: grind coarser
 const IDEAL = { seconds: 28 };
 
 // A plugin with a grinder at 18 and the given mode for the profile in use.
+// Changes go one step at a time here; the sized ones have their own part below.
 async function ready(mode, { settings, grinder = {}, ...options } = {}) {
-  const t = await load(settings, { grinder: makeGrinder(grinder), ...options });
+  const t = await load({ GrindSizing: false, ...settings }, { grinder: makeGrinder(grinder), ...options });
   t.setTile(t.grinder.setting);
   t.post = (body) => t.json("grind", { method: "POST", body });
   t.grind = async (query = {}) => (await t.json("grind", { query })).body;
@@ -600,6 +601,296 @@ for (const trouble of [{ refuse: "no" }, { jam: true }]) {
   const t = await ready(null);
   t.grinder.id = undefined;
   assert.equal((await t.post({ mode: "auto", profile: PROFILE })).status, 409, "a grinder without an id cannot be bound");
+}
+
+// --- Sized changes ---------------------------------------------------------------------
+//
+// Unless it is switched off, how far a change goes comes from the stored shots.
+// Here the ideal range is 30 to 34 s, so 32 s is wanted; the starting guess is
+// 2.4 s of shot time per number on the dial, and no change is larger than 1.5.
+
+const LIST = "GET /shots?limit=60&profileTitle=" + encodeURIComponent(PROFILE);
+const WANTED = { on: true, min: 18, max: 40, idealMin: 30, idealMax: 34 };
+const NO_FLOW = { on: false, min: 1, max: 3.5, idealMin: 1.5, idealMax: 2.5 };
+const QUICK = { seconds: 29.2 }; // 2.8 s short of 32: 1.17 numbers at 2.4 s a number
+
+async function sizing(mode, { settings, rule = { time: WANTED, flow: NO_FLOW }, ...options } = {}) {
+  const t = await ready(mode, { settings: { GrindSizing: true, ...settings }, ...options });
+  const saved = await t.json("rules", { method: "POST", body: { profile: PROFILE, rule } });
+  assert.equal(saved.status, 200, "limits saved: " + JSON.stringify(saved.body));
+  t.offer = async (shot) => {
+    await t.shoot(shot);
+    return (await t.cell()).text;
+  };
+  return t;
+}
+
+// One shot and nothing stored: the miss, at the starting guess.
+{
+  const t = await sizing("ask");
+  assert.equal(await t.offer(QUICK), "18 → 16.8", "2.8 s short is 1.2 numbers finer");
+  assert.ok(t.requests.includes(LIST), "the stored shots of the profile were read");
+  assert.equal(await t.offer({ seconds: 32 }), "No change", "an ideal shot still offers nothing");
+  // Those two are stored shots now, and they count: 19.33 for this shot, 18 and
+  // 16.83 for the two before, weighed 1, 0.75 and 0.5625.
+  assert.equal(await t.offer({ seconds: 35.2 }), "18 → 18.3", "a long shot after a short one at the same number: hardly any change");
+
+  const long = await sizing("ask");
+  assert.equal(await long.offer({ seconds: 35.2 }), "18 → 19.3", "3.2 s long is 1.3 numbers coarser");
+  const far = await sizing("ask");
+  assert.equal(await far.offer(FAST), "18 → 16.5", "a shot far off goes the largest change, no further");
+
+  const other = await sizing("ask", { settings: { HigherIsCoarser: false } });
+  assert.equal(await other.offer(QUICK), "18 → 19.2", "finer is a higher number on a dial that runs the other way");
+  const small = await sizing("ask", { settings: { GrindMaxChange: 0.5 } });
+  assert.equal(await small.offer(QUICK), "18 → 17.5", "the largest change is a setting");
+  const sure = await sizing("ask", { settings: { GrindSecondsPerNumber: 5.6 } });
+  assert.equal(await sure.offer(QUICK), "18 → 17.5", "and so is the starting guess");
+  const whole = await sizing("ask", { grinder: { setting: 40, min: 1, max: 80, step: 1 } });
+  assert.equal(await whole.offer(QUICK), "40 → 39", "on the grinder's own steps");
+  const middle = await sizing("ask", {
+    settings: { GrindMaxChange: 3 },
+    rule: { time: { on: true, min: 25, max: 35, idealMin: null, idealMax: null }, flow: NO_FLOW },
+  });
+  assert.equal(await middle.offer({ seconds: 24.2 }), "18 → 15.6", "without an ideal range, the middle of the limits is wanted");
+}
+
+// The dial's own limits.
+{
+  const t = await sizing("ask", { grinder: { setting: 15.4 } });
+  assert.equal(await t.offer(QUICK), "15.4 → 15", "as far as the dial goes");
+  const low = await sizing("ask", { grinder: { setting: 15 } });
+  await low.shoot(QUICK);
+  assert.match((await low.grind()).note.text, /lowest number the grinder allows \(15\)/, "and no further");
+}
+
+// Shots at one number vary by a couple of seconds, so one shot does not decide
+// alone: recent shots of the same beans say where the right number is, the
+// newest counting most.
+{
+  const t = await sizing("ask");
+  [32, 31, 33, 32, 32].forEach((seconds, index) => t.remember({ grind: 18, seconds, hoursAgo: 5 - index }));
+  assert.equal(await t.offer(QUICK), "18 → 17.7", "five good shots at 18 hold one quick shot back");
+
+  const stale = await sizing("ask");
+  [32, 31, 33, 32, 32].forEach((seconds, index) => stale.remember({ grind: 18, seconds, hoursAgo: 100 - index }));
+  assert.equal(await stale.offer(QUICK), "18 → 16.8", "shots from days ago say nothing about these beans today");
+
+  const many = await sizing("ask");
+  // Two days ago these beans wanted about 20; since then, 18.
+  for (let index = 0; index < 20; index++) many.remember({ grind: 19, seconds: 34.5, hoursAgo: 60 - index });
+  for (let index = 0; index < 8; index++) many.remember({ grind: 18, seconds: 32, hoursAgo: 9 - index });
+  assert.equal(await many.offer(QUICK), "18 → 17.7", "only the last few count");
+}
+
+// What a stored shot must be to count.
+for (const [what, shot, settings] of [
+  ["another profile", { profile: "Filter" }],
+  ["other beans", { context: { coffeeName: "Kenya" } }],
+  ["not stopped by weight or volume", { stopReason: "machineEnded" }],
+  ["never judged by Shot check", { judged: false }],
+  ["a number that is not on the dial", { grind: 50 }],
+  ["a grind that is not a number", { grind: "fine" }],
+  ["a time far too long for the grind to explain", { seconds: 79.7 }],
+  ["a time far too short", { seconds: 12 }],
+  ["further off than one change reaches", { seconds: 37 }],
+]) {
+  const t = await sizing("ask", { settings });
+  for (let index = 0; index < 5; index++) t.remember({ grind: 18, seconds: 32, hoursAgo: 5 - index, ...shot });
+  assert.equal(await t.offer(QUICK), "18 → 16.8", "left out: " + what);
+}
+{
+  const t = await sizing("ask", { settings: { CountAllStops: true } });
+  for (let index = 0; index < 5; index++) t.remember({ grind: 18, seconds: 32, hoursAgo: 5 - index, stopReason: "machineEnded" });
+  assert.equal(await t.offer({ ...QUICK, stopReason: "machineEnded" }), "18 → 17.6", "every stop counts if the setting says so");
+}
+
+// How much a number changes the shot time is learned from shots pulled close
+// together at different numbers, whatever the beans; where the right number is,
+// only from these beans.
+{
+  const t = await sizing("ask");
+  [[18, 32], [17, 37], [18, 32], [17, 37], [18, 32]].forEach(([grind, seconds], index) =>
+    t.remember({ grind, seconds, hoursAgo: 5 - index, context: { coffeeName: "Kenya" } }));
+  assert.equal(await t.offer(QUICK), "18 → 17.2", "5 s a number in the history makes the same miss a smaller change");
+  assert.deepEqual((await t.grind()).sizing, { most: 1.5, perNumber: 3.7, changes: 4 }, "and the page can say what was learned");
+
+  const apart = await sizing("ask");
+  [[18, 32], [17, 37], [18, 32], [17, 37]].forEach(([grind, seconds], index) =>
+    apart.remember({ grind, seconds, hoursAgo: 75 - 15 * index, context: { coffeeName: "Kenya" } }));
+  assert.equal(await apart.offer(QUICK), "18 → 16.8", "shots half a day apart do not show what a change did");
+  assert.deepEqual((await apart.grind()).sizing, { most: 1.5, perNumber: 2.4, changes: 0 }, "so the guess stands");
+
+  const wild = await sizing("ask");
+  [[18, 32], [17, 20], [18, 32], [17, 20], [18, 32]].forEach(([grind, seconds], index) =>
+    wild.remember({ grind, seconds, hoursAgo: 5 - index, context: { coffeeName: "Kenya" } }));
+  await wild.shoot(QUICK);
+  assert.equal((await wild.grind()).sizing.perNumber, 0.8, "what is learned stays within three times the guess");
+}
+
+// Advice that the shot time does not give has no size: one step, as before.
+{
+  const flow = { on: true, min: 1, max: 3.5, idealMin: 1.5, idealMax: 2.5 };
+  const t = await sizing("ask", { rule: { time: WANTED, flow } });
+  assert.equal(await t.offer({ seconds: 32, flow: () => 3 }), "18 → 17.8", "the ending flow alone asks for finer");
+  assert.equal(t.requests.includes(LIST), false, "the stored shots are not read for it");
+}
+
+// Without the stored shots there is no size either.
+{
+  const broken = await sizing("ask");
+  broken.failing = [LIST];
+  assert.equal(await broken.offer(QUICK), "18 → 17.8", "Decaid cannot list the shots: one step");
+  assert.ok(broken.logged.some((line) => /stored shots/.test(line)), "and the log says why");
+
+  const silent = await sizing("ask");
+  silent.hung = [LIST];
+  await silent.shoot(QUICK);
+  await pause(60);
+  assert.equal((await silent.cell()).text, "18 → 17.8", "Decaid does not answer: one step, after a short wait");
+
+  const unsaved = await sizing("ask", { settings: { SaveToShot: false } });
+  assert.equal(await unsaved.offer(QUICK), "18 → 17.8", "results are not kept with the shots: one step");
+  assert.equal(unsaved.requests.includes(LIST), false, "and nothing is read");
+  assert.equal((await unsaved.grind()).sizing, null, "the page does not promise sized changes");
+
+  const off = await ready("ask");
+  assert.equal((await off.grind()).sizing, null, "nor when sizing is switched off");
+}
+
+// Automatic: a sized change goes as far as the reach allows by itself.
+{
+  const t = await sizing("auto", { settings: { GrindAgree: 1, GrindReach: 1 } });
+  await t.shoot({ seconds: 26 });
+  assert.deepEqual(commands(t), ["17"], "16.5 was wanted; the reach is 1 from 18");
+  await t.shoot({ seconds: 26 });
+  assert.deepEqual(commands(t), ["17"], "at the reach it does not go on by itself");
+  assert.deepEqual([(await t.cell()).label, (await t.cell()).text], ["Tap to set", "17 → 15.5"], "it asks, with the size it wants");
+  assert.match((await t.grind()).note.text, /more than 1 from 18/, "and says why");
+  assert.equal((await t.post({ apply: 15.5 })).status, 200, "a tap sends it");
+  await pause(30);
+  assert.deepEqual(commands(t), ["17", "15.5"], "all the way");
+
+  const two = await sizing("auto", { settings: { GrindReach: 2 } });
+  await two.shoot(QUICK);
+  assert.deepEqual(commands(two), [], "shots in a row must still agree first");
+  await two.shoot(QUICK);
+  assert.deepEqual(commands(two), ["16.8"], "then both of them say how far");
+}
+
+// A grinder that really makes 3 s a number, shots that vary, and the right
+// number at 17: the changes find it and stay near it.
+{
+  const t = await sizing("auto", { settings: { GrindAgree: 1, GrindReach: 20 }, grinder: { setting: 20 } });
+  const noise = [0.8, -1.4, 1.9, -0.6, -2.3, 1.1, 0.3, 2.4, -1.7, 0.5, -0.9, 1.5];
+  const numbers = [];
+  for (const extra of noise) {
+    numbers.push(t.grinder.setting);
+    await t.shoot({ seconds: Math.round((32 - 3 * (t.grinder.setting - 17) + extra) * 10) / 10 });
+  }
+  const off = numbers.map((number) => Math.abs(number - 17));
+  assert.ok(off[3] <= 0.5, "within half a number by the fourth shot: " + numbers.join(", "));
+  assert.ok(Math.max(...off.slice(3)) <= 0.6, "and it stays there: " + numbers.join(", "));
+}
+
+// A shot that was not stopped at its weight or volume may still be offered for
+// a tap, but its time says too little to size by.
+{
+  const t = await sizing("ask");
+  assert.equal(await t.offer({ ...QUICK, stopReason: "machineEnded" }), "18 → 17.8", "one step for a shot stopped another way");
+  assert.equal(t.requests.includes(LIST), false, "and the stored shots are not read for it");
+}
+
+// The largest change is measured from where the grinder is, also between two
+// of its steps, and the arithmetic of tenths does not shorten it.
+{
+  const between = await sizing("ask", { grinder: { setting: 17.84 } });
+  assert.equal(await between.offer(FAST), "17.84 → 16.4", "1.44, not the 1.54 that 16.3 would be");
+  const tenths = await sizing("ask", { settings: { GrindMaxChange: 0.3 } });
+  assert.equal(await tenths.offer(QUICK), "18 → 17.7", "0.3 is three steps of 0.1");
+  const top = await sizing("ask", { grinder: { setting: 22.6 } });
+  assert.equal(await top.offer({ seconds: 35.2 }), "22.6 → 23", "as far as the top of the dial");
+}
+
+// Stored shots in any order, and one dated after the shot just pulled.
+{
+  const t = await sizing("ask");
+  [[3, 33], [5, 32], [1, 32], [4, 31], [2, 32]].forEach(([hoursAgo, seconds]) => t.remember({ grind: 18, seconds, hoursAgo }));
+  assert.equal(await t.offer(QUICK), "18 → 17.7", "they are put in order of time first");
+  const later = await sizing("ask");
+  for (let index = 0; index < 5; index++) later.remember({ grind: 18, seconds: 32, hoursAgo: -1 - index });
+  assert.equal(await later.offer(QUICK), "18 → 16.8", "a shot from after this one says nothing about it");
+}
+
+// An older shot that is left out does not make the ones before it count less.
+{
+  const t = await sizing("ask");
+  t.remember({ grind: 18, seconds: 33.9, hoursAgo: 2 });
+  t.remember({ grind: 18, seconds: 37, hoursAgo: 1 });
+  assert.equal(await t.offer(QUICK), "18 → 17.7", "16.83 for this shot and 18.79, weighed 1 and 0.75");
+}
+
+// Decaid lists other profiles too if it does not know the filter.
+{
+  const t = await sizing("ask");
+  t.ignoresTitle = true;
+  for (let index = 0; index < 5; index++) t.remember({ grind: 18, seconds: 32, hoursAgo: 5 - index, profile: "Filter" });
+  assert.equal(await t.offer(QUICK), "18 → 16.8", "another profile's shots are left out here as well");
+}
+
+// What a number is worth, on a dial that runs the other way, at its upper
+// bound, and with a shot the grind does not explain.
+{
+  const other = await sizing("ask", { settings: { HigherIsCoarser: false } });
+  [[18, 32], [19, 37], [18, 32], [19, 37], [18, 32]].forEach(([grind, seconds], index) =>
+    other.remember({ grind, seconds, hoursAgo: 5 - index, context: { coffeeName: "Kenya" } }));
+  await other.shoot(QUICK);
+  assert.equal((await other.grind()).sizing.perNumber, 3.7, "a higher number is finer there, and slower");
+
+  const steep = await sizing("ask");
+  [[18, 32], [17, 52], [18, 32], [17, 52], [18, 32]].forEach(([grind, seconds], index) =>
+    steep.remember({ grind, seconds, hoursAgo: 5 - index, context: { coffeeName: "Kenya" } }));
+  await steep.shoot(QUICK);
+  assert.equal((await steep.grind()).sizing.perNumber, 7.2, "never more than three times the guess");
+
+  const choked = await sizing("ask", { rule: { time: { ...WANTED, max: 90 }, flow: NO_FLOW } });
+  choked.remember({ grind: 19, seconds: 32, hoursAgo: 1 });
+  await choked.shoot({ seconds: 70 });
+  assert.deepEqual((await choked.grind()).sizing, { most: 1.5, perNumber: 2.4, changes: 0 }, "a shot of 70 s teaches nothing about the dial");
+}
+
+// Automatic and the reach, in tenths, upwards, and when there is no size.
+{
+  const tenths = await sizing("auto", { settings: { GrindAgree: 1, GrindReach: 0.3 } });
+  await tenths.shoot(QUICK);
+  assert.deepEqual(commands(tenths), ["17.7"], "a reach of 0.3 is three steps, sent as a plain number");
+
+  const up = await sizing("auto", { settings: { GrindAgree: 1, GrindReach: 1, HigherIsCoarser: false } });
+  await up.shoot(QUICK);
+  assert.deepEqual(commands(up), ["19"], "finer is upwards on that dial; 19.2 was wanted");
+
+  const plain = await sizing("auto", { settings: { GrindAgree: 1, GrindReach: 0.1 } });
+  plain.failing = [LIST];
+  await plain.shoot(QUICK);
+  assert.deepEqual(commands(plain), [], "one step that passes the reach is not sent in part");
+  assert.deepEqual([(await plain.cell()).label, (await plain.cell()).text], ["Tap to set", "18 → 17.8"], "it is offered whole");
+
+  // The reach was 2 when 19.5 was reached by itself, and is 0.3 after a restart.
+  const far = await sizing("auto", { settings: { GrindAgree: 1, GrindReach: 2 } });
+  await far.shoot({ seconds: 36 });
+  assert.deepEqual(commands(far), ["19.5"], "coarser by itself, within 2 of 18");
+  const back = await sizing(null, {
+    settings: { GrindAgree: 1, GrindReach: 0.3 }, kept: far.kept, grinder: { setting: 19.5 },
+  });
+  await back.shoot({ seconds: 29.6 });
+  assert.deepEqual(commands(back), [], "a change that ends outside the reach is not sent, also towards the number a person chose");
+  assert.equal((await back.cell()).label, "Tap to set", "it asks");
+}
+
+// The page explains it.
+{
+  const t = await sizing("auto");
+  assert.match((await t.call("ui")).body, /sized from your stored shots/, "in the Grinder box");
 }
 
 console.log("shot-check grind tests: OK");

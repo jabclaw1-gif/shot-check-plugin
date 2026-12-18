@@ -80,23 +80,25 @@ const grinder = {
   },
 };
 
-const t = await load({ GrindAgree: 2 }, { grinder });
+// One step at a time first; a sized change comes at the end.
+const t = await load({ GrindAgree: 2, GrindSizing: false }, { grinder });
 // Streamline's Follow Grinder: a number the grinder comes to rest at becomes the tile.
 let followed = null;
+let tiled = t; // the plugin whose Decaid shows the tile
 const follow = setInterval(() => {
   const { setting } = board.published.at(-1);
   if (setting === undefined || setting === followed) return;
   followed = setting;
-  t.setTile(Number(setting));
+  tiled.setTile(Number(setting));
 }, 2);
 await pause(20);
 
 const post = (body) => t.json("grind", { method: "POST", body });
 const cell = async () => ownCells(await t.skin()).at(-1);
-async function shoot(options) {
-  await t.pull(options);
+async function shoot(options, plugin = t) {
+  await plugin.pull(options);
   for (let i = 0; i < 300; i++) {
-    const now = (await t.json("grind")).body;
+    const now = (await plugin.json("grind")).body;
     if (!now.sending) break;
     await pause(10);
   }
@@ -148,7 +150,22 @@ const { body: undone } = await post({ undo: true });
 assert.equal(undone.sending, true, "undo goes the same way");
 await until("the undo", (now) => now.state === "idle" && Math.abs(now.setting - before) <= 0.05);
 
-clearInterval(follow);
+// A sized change is a longer trip for the motor: a shot 8 s short of the
+// middle of the ideal range asks for the largest change, 1.5 numbers, at once.
 t.plugin.onUnload();
+const sized = await load({ GrindAgree: 1, GrindReach: 5 }, { grinder });
+tiled = sized;
+const start = (await motorState()).setting;
+sized.setTile(Number(start));
+const chosen = await sized.json("grind", { method: "POST", body: { mode: "auto", profile: PROFILE } });
+assert.equal(chosen.status, 200, "automatic, with sized changes: " + JSON.stringify(chosen.body));
+await shoot(FAST, sized);
+const landed = await until("the sized change", (now) => now.state === "idle" && now.setting < start - 1);
+assert.ok(Math.abs(landed.setting - (start - 1.5)) <= 0.1, "1.5 numbers finer in one go: " + start + " to " + landed.setting);
+assert.equal(ownCells(await sized.skin()).at(-1).label, "Grind set", "and the row says so");
+assert.equal(sized.context.grinderSetting, Number(landed.setting).toFixed(2), "the tile follows");
+
+clearInterval(follow);
+sized.plugin.onUnload();
 board.stop();
 console.log("shot-check with the grind motor: OK");

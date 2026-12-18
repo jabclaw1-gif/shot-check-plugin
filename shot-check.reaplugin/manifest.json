@@ -2,8 +2,8 @@
   "id": "shot-check.reaplugin",
   "author": "jabclaw1-gif",
   "name": "Shot check",
-  "description": "Checks every espresso against limits you set per profile, by shot time and by the flow at the end of the shot. Shows PASS or FAIL on the Streamline dashboard, says whether to grind finer or coarser, and can set a connected grinder to match.",
-  "version": "0.2.1",
+  "description": "Checks every espresso against limits you set per profile, by shot time and by the flow at the end of the shot. Shows PASS or FAIL on the Streamline dashboard, says whether to grind finer or coarser, and can set a connected grinder to match, by an amount worked out from your stored shots.",
+  "version": "0.3.0",
   "apiVersion": 1,
   "permissions": [
     "log",
@@ -55,8 +55,26 @@
     "GrindStep": {
       "type": "number",
       "label": "Grind change per step",
-      "description": "How far one change moves the grinder, in numbers on its dial (0.05 to 10). Never less than the grinder's own step.",
+      "description": "How far one change moves the grinder when changes are not sized, in numbers on its dial (0.05 to 10). Never less than the grinder's own step.",
       "default": 0.2
+    },
+    "GrindSizing": {
+      "type": "boolean",
+      "label": "Size each grind change from your shots",
+      "description": "On: how far a change goes is worked out from the shots stored for the profile: how much a number on the dial changes the shot time, and where recent shots of the same beans put the right number. Needs \"Save the result with the shot\". Off: every change is one step.",
+      "default": true
+    },
+    "GrindSecondsPerNumber": {
+      "type": "number",
+      "label": "Sized changes: starting guess (seconds per number)",
+      "description": "How many seconds of shot time one whole number on the grinder's dial is worth (0.1 to 60). Only a starting point: it is corrected from your own shots, between a third of this and three times this. 2.4 was measured on a WPM ZD-19SG+; set it for another grinder.",
+      "default": 2.4
+    },
+    "GrindMaxChange": {
+      "type": "number",
+      "label": "Sized changes: largest single change",
+      "description": "No single change moves the grinder further than this, in numbers on its dial (0.05 to 20). Never less than the grinder's own step.",
+      "default": 1.5
     },
     "GrindAgree": {
       "type": "number",
